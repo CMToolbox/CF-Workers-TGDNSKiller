@@ -358,14 +358,13 @@ test('权限自检：getChatMember 失败（被踢/网络错误）按无权限�
   assert.equal(ctx.db.__violations.size, 0);
 });
 
-// ------------------------------------------------ 6. 管理员豁免
+// ------------------------------------------------ 6. 管理员 / 群主：照删照提醒、只是不禁言
 
-test('EXEMPT_ADMINS=true：目标是管理员/群主时零动作', async (t) => {
+test('目标是管理员/群主：删消息 + 发提醒，但不调用禁言', async (t) => {
   for (const [index, status] of ['administrator', 'creator'].entries()) {
     const chatId = -1008000000000 - index;
     const ctx = setup(t, {
       stub: { botMember: { status: 'creator' }, targetMember: { status } },
-      env: { EXEMPT_ADMINS: 'true' },
     });
 
     await deliver(
@@ -373,12 +372,32 @@ test('EXEMPT_ADMINS=true：目标是管理员/群主时零动作', async (t) => 
       makeGroupUpdate({ updateId: 5000 + index, messageId: 200 + index, chatId, text: 'DNS泄露' }),
     );
 
-    assert.deepEqual(ctx.stub.actionCalls(), [], `目标为 ${status} 时应豁免`);
-    assert.equal(ctx.db.__violations.size, 0, '豁免时不应计数');
+    assert.equal(ctx.stub.count('deleteMessage'), 1, `目标为 ${status} 时仍应删除消息`);
+    assert.equal(ctx.stub.count('restrictChatMember'), 0, `目标为 ${status} 时不得尝试禁言（Telegram 会 400）`);
+    assert.equal(ctx.stub.last('sendMessage').text, notice(1), `目标为 ${status} 时提醒照发`);
+    assert.equal(ctx.db.__violations.size, 1, '管理员命中也要计数，否则无法自测疗程数');
   }
 });
 
-test('EXEMPT_ADMINS=false：目标是管理员也照样处理', async (t) => {
+test('管理员三连命中：疗程依次 1/2/3，且全程零次禁言', async (t) => {
+  const ctx = setup(t, {
+    stub: { botMember: { status: 'creator' }, targetMember: { status: 'creator' } },
+  });
+
+  for (const index of [1, 2, 3]) {
+    await deliver(ctx, makeGroupUpdate({ updateId: 5200 + index, messageId: 300 + index, text: 'DNS泄露' }));
+  }
+
+  assert.equal(ctx.stub.count('restrictChatMember'), 0, '群主全程不应被尝试禁言');
+  assert.equal(ctx.stub.count('deleteMessage'), 3);
+  assert.deepEqual(
+    ctx.stub.payloads('sendMessage').map((p) => p.text),
+    [notice(1), notice(2), notice(3)],
+    '疗程数 = 当日序号，管理员照常累加',
+  );
+});
+
+test('已移除的 EXEMPT_ADMINS 变量不再有任何效果', async (t) => {
   const ctx = setup(t, {
     stub: { botMember: { status: 'creator' }, targetMember: { status: 'administrator' } },
     env: { EXEMPT_ADMINS: 'false' },
@@ -386,8 +405,9 @@ test('EXEMPT_ADMINS=false：目标是管理员也照样处理', async (t) => {
 
   await deliver(ctx, hit(1));
 
-  assert.equal(ctx.stub.count('restrictChatMember'), 1);
-  assert.equal(ctx.stub.last('sendMessage').text, notice(1));
+  assert.equal(ctx.stub.count('deleteMessage'), 1, '旧变量为 false 也照删');
+  assert.equal(ctx.stub.count('restrictChatMember'), 0, '旧变量为 false 也不禁言管理员');
+  assert.equal(ctx.stub.last('sendMessage').text, notice(1), '旧变量不影响提醒');
 });
 
 // ------------------------------------------------ 7. 失败容错

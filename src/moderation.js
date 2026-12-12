@@ -31,11 +31,7 @@ export function hasModerationRights(member) {
   return member.status === 'administrator' && member.can_delete_messages === true && member.can_restrict_members === true;
 }
 
-/**
- * 使某个群的权限缓存立即失效（权限刚变更、或禁言失败时调用）。
- * @param {number} chatId 群 ID。
- * @returns {void}
- */
+/** 让某个群的权限缓存立即失效（权限变更、或禁言失败时调用）。 */
 export function invalidatePermissionCache(chatId) {
   permissionCache.delete(chatId);
 }
@@ -91,24 +87,25 @@ function isCandidateMessage(message) {
   return message.sender_chat === undefined || message.sender_chat === null ? extractText(message) !== '' : false;
 }
 
-/** 目标是否管理员/群主（EXEMPT_ADMINS 生效时）。 */
-async function isExemptTarget(cfg, chatId, userId) {
+/**
+ * 目标是否管理员/群主。语义是**只跳过禁言，不跳过删除与提醒**：Telegram 不允许
+ * 禁言管理员，硬发 restrictChatMember 只会拿到 "user is an administrator" 400。
+ */
+async function isPrivilegedTarget(cfg, chatId, userId) {
   try {
     const member = await call(cfg.botToken, 'getChatMember', { chat_id: chatId, user_id: userId });
     return member !== null && member !== undefined && (member.status === 'creator' || member.status === 'administrator');
   } catch (err) {
-    // 查不到就按“非管理员”处理：宁可执行管理动作，也不放过违规。
+    // 查不到就按“普通成员”处理：宁可尝试禁言（失败也不谎报），也不算漏掉删除与提醒。
     console.warn(`[moderation] getChatMember(target) failed: ${describeError(err)}`);
     return false;
   }
 }
 
 /**
- * 计算解禁时刻 = min(now + 理论时长, 本地当日 23:59:59)，且不低于 now + 60。
- *
- * 不跨日是因为跨日会出现“禁言还在、次日计数已清零”的矛盾；抬到 now+60 是因为
- * Telegram 把 until_date 距当前不足 30 秒的请求当成**永久禁言** —— 宁可极端情况下
- * 略微越过午夜，也不能把用户永久封掉。
+ * 解禁时刻 = min(now + 理论时长, 本地当日 23:59:59)，且不低于 now + 60：不跨日是为了避免
+ * “禁言还在、次日计数已清零”；抬到 now+60 是因为 Telegram 把距当前 <30 秒的 until_date
+ * 当成**永久禁言** —— 宁可略微越过午夜，也不能把用户永久封掉。
  * @param {number} now 当前 unix 秒。
  * @param {number} tierMinutes 本档理论禁言分钟数。
  * @param {Date} nowDate 当前时刻（用于算时区日界）。
@@ -212,11 +209,9 @@ export async function handleUpdate(update, env, cfg) {
       console.log(`[moderation] no rights in chat ${chatId}, silent skip`);
       return;
     }
-    if (cfg.exemptAdmins && (await isExemptTarget(cfg, chatId, userId))) {
-      console.log(`[moderation] user ${userId} is admin in chat ${chatId}, exempted`);
-      return;
-    }
 
+    // 管理员/群主也计数：否则群主连发 3 条就测不出 1/2/3 个疗程的文案。
+    const privileged = await isPrivilegedTarget(cfg, chatId, userId);
     const nowDate = new Date();
     const day = dayKey(nowDate, cfg.tzName);
     const count = await bumpViolation(env.DB, {
@@ -234,15 +229,20 @@ export async function handleUpdate(update, env, cfg) {
     const actualMinutes = Math.max(1, Math.round((untilTs - now) / 60));
 
     await tryDeleteMessage(cfg.botToken, chatId, Number(message.message_id));
-    // 禁言失败绝不发提醒（否则谎报），并清掉权限缓存让下一条消息重新校验。
-    if (!(await tryRestrictMember(cfg.botToken, chatId, userId, untilTs))) {
-      invalidatePermissionCache(chatId);
-      return;
+
+    // 管理员/群主跳过禁言（Telegram 不允许），删除与提醒照旧；普通成员禁言失败则不发提醒（不谎报）。
+    let muted = false;
+    if (!privileged) {
+      if (!(await tryRestrictMember(cfg.botToken, chatId, userId, untilTs))) {
+        invalidatePermissionCache(chatId);
+        return;
+      }
+      muted = true;
     }
     await trySendNotice({ cfg, chatId, from, minutes: tierMinutes, actualMinutes, courses });
     console.log(
-      `[moderation] chat=${chatId} user=${userId} day=${day} count=${count} ` +
-        `tier=${tierMinutes}min actual=${actualMinutes}min until=${untilTs}`,
+      `[moderation] chat=${chatId} user=${userId} day=${day} count=${count} tier=${tierMinutes}min ` +
+        `actual=${actualMinutes}min until=${untilTs} privileged=${privileged} muted=${muted}`,
     );
   } catch (err) {
     console.error('[moderation] handleUpdate failed', err instanceof Error ? err.stack : String(err));

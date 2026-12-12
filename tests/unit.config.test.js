@@ -54,7 +54,7 @@ test('默认值：时区 Asia/Shanghai，base=5 分钟，封顶=0（不封顶）
 test('默认值：BOT_TOKEN 缺省为空串，其余开关为安全默认', () => {
   const cfg = loadConfig({});
   assert.equal(cfg.botToken, '');
-  assert.equal(cfg.exemptAdmins, true, 'EXEMPT_ADMINS 缺省为 true');
+  assert.equal('exemptAdmins' in cfg, false, 'EXEMPT_ADMINS 已从配置中移除');
   assert.equal(cfg.watchEdits, false, 'WATCH_EDITS 缺省为 false');
   assert.equal(cfg.webhookSecret, '');
   assert.equal(cfg.adminSecret, '');
@@ -198,13 +198,14 @@ test('TZ_NAME：非法时区回退 Asia/Shanghai', () => {
   assert.equal(loadConfig({ TZ_NAME: '' }).tzName, 'Asia/Shanghai');
 });
 
-test('开关解析：EXEMPT_ADMINS / WATCH_EDITS 支持 true/false/1/0/on/off', () => {
-  assert.equal(loadConfig({ EXEMPT_ADMINS: 'false' }).exemptAdmins, false);
-  assert.equal(loadConfig({ EXEMPT_ADMINS: '0' }).exemptAdmins, false);
-  assert.equal(loadConfig({ EXEMPT_ADMINS: 'on' }).exemptAdmins, true);
+test('开关解析：WATCH_EDITS 支持 true/false/1/0/on/off；EXEMPT_ADMINS 已废弃不生效', () => {
   assert.equal(loadConfig({ WATCH_EDITS: 'true' }).watchEdits, true);
   assert.equal(loadConfig({ WATCH_EDITS: 'off' }).watchEdits, false);
   assert.equal(loadConfig({ WATCH_EDITS: 'maybe' }).watchEdits, false, '无法识别的值回落默认 false');
+  // EXEMPT_ADMINS 已移除：无论给什么值都不应出现在配置里，也不影响其它字段
+  for (const value of ['true', 'false', '0', 'on']) {
+    assert.equal('exemptAdmins' in loadConfig({ EXEMPT_ADMINS: value }), false, `EXEMPT_ADMINS=${value} 不应再生效`);
+  }
 });
 
 test('loadConfig 永不抛异常：undefined env 与各种脏配置', () => {

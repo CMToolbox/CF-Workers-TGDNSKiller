@@ -94,15 +94,19 @@ test('bot 被移除出群或 chat 不存在时同样静默', async () => {
   }
 });
 
-test('EXEMPT_ADMINS=true 时目标为管理员则跳过且不计数', async () => {
-  const ctx = makeCtx({ stubOptions: { targetMember: { status: 'administrator' } } });
+test('目标是群主(creator)：删消息 + 计数 + 提醒，但不禁言', async () => {
+  const ctx = makeCtx({ stubOptions: { targetMember: { status: 'creator' } } });
   const chatId = -103005;
   const restore = silenceConsole();
   try {
     await handleUpdate(messageUpdate(13, 'DNS泄露', { chat: { id: chatId, type: 'supergroup' } }), ctx.env, ctx.cfg);
-    assert.deepEqual(actionMethods(ctx.stub), []);
-    assert.equal(ctx.env.DB.__violations.size, 0, '不计入违规表');
-    assert.equal(ctx.env.DB.__handled.size, 1, '去重位在权限/豁免判定之前抢占（防重投重复计费）');
+
+    assert.equal(ctx.stub.payloads('deleteMessage').length, 1, '管理员的消息照删');
+    assert.equal(ctx.stub.payloads('restrictChatMember').length, 0, '绝不尝试禁言管理员（Telegram 会 400）');
+    const notices = ctx.stub.payloads('sendMessage');
+    assert.equal(notices.length, 1, '管理员照收提醒');
+    assert.match(notices[0].text, /禁言1个疗程$/);
+    assert.equal(ctx.env.DB.__violations.size, 1, '管理员也计数，否则测不出疗效序号');
   } finally {
     restore();
     ctx.stub.restore();
@@ -110,16 +114,90 @@ test('EXEMPT_ADMINS=true 时目标为管理员则跳过且不计数', async () =
   }
 });
 
-test('EXEMPT_ADMINS=false 时管理员同样被处理', async () => {
-  const ctx = makeCtx({
-    stubOptions: { targetMember: { status: 'administrator' } },
-    envOverrides: { EXEMPT_ADMINS: 'false' },
-  });
+test('目标是管理员(administrator)：同样删消息 + 提醒 + 不禁言', async () => {
+  const ctx = makeCtx({ stubOptions: { targetMember: { status: 'administrator' } } });
   const chatId = -103006;
   const restore = silenceConsole();
   try {
     await handleUpdate(messageUpdate(14, 'DNS泄露', { chat: { id: chatId, type: 'supergroup' } }), ctx.env, ctx.cfg);
+
+    assert.deepEqual(actionMethods(ctx.stub), ['deleteMessage', 'sendMessage']);
+    assert.equal(ctx.stub.payloads('restrictChatMember').length, 0);
+    assert.match(ctx.stub.payloads('sendMessage')[0].text, /禁言1个疗程$/);
+  } finally {
+    restore();
+    ctx.stub.restore();
+    invalidatePermissionCache(chatId);
+  }
+});
+
+test('管理员连发 3 条：疗程依次 1 / 2 / 3，始终不禁言', async () => {
+  const ctx = makeCtx({ stubOptions: { targetMember: { status: 'administrator' } } });
+  const chatId = -103007;
+  const restore = silenceConsole();
+  try {
+    for (const updateId of [15, 16, 17]) {
+      await handleUpdate(messageUpdate(updateId, 'DNS泄露', { chat: { id: chatId, type: 'supergroup' } }), ctx.env, ctx.cfg);
+    }
+
+    const notices = ctx.stub.payloads('sendMessage');
+    assert.equal(notices.length, 3);
+    ['1', '2', '3'].forEach((n, index) => {
+      assert.match(notices[index].text, new RegExp(`禁言${n}个疗程$`), `第 ${index + 1} 次文案应为 ${n} 个疗程`);
+    });
+    assert.equal(ctx.stub.payloads('restrictChatMember').length, 0, '三次都不禁言');
+    assert.equal(ctx.stub.payloads('deleteMessage').length, 3, '三次都删消息');
+  } finally {
+    restore();
+    ctx.stub.restore();
+    invalidatePermissionCache(chatId);
+  }
+});
+
+test('普通成员照常：删消息 + 禁言 + 提醒 各一次', async () => {
+  const ctx = makeCtx({ stubOptions: { targetMember: { status: 'member' } } });
+  const chatId = -103008;
+  const restore = silenceConsole();
+  try {
+    await handleUpdate(messageUpdate(18, 'DNS泄露', { chat: { id: chatId, type: 'supergroup' } }), ctx.env, ctx.cfg);
     assert.deepEqual(actionMethods(ctx.stub), ['deleteMessage', 'restrictChatMember', 'sendMessage']);
+    assert.equal(ctx.stub.payloads('restrictChatMember').length, 1, '普通成员必须被禁言');
+  } finally {
+    restore();
+    ctx.stub.restore();
+    invalidatePermissionCache(chatId);
+  }
+});
+
+test('管理员禁言被 Telegram 拒绝的场景不再发生（不发 restrictChatMember）', async () => {
+  // 线上真实故障：群主发命中消息 → 代码走到禁言 → 400 "user is an administrator" → 提醒被吞。
+  // 新流程对 privileged 目标直接不发禁言请求，因此那个 400 不可能再出现。
+  const ctx = makeCtx({
+    stubOptions: { targetMember: { status: 'creator' }, failRestrict: true },
+  });
+  const chatId = -103009;
+  const restore = silenceConsole();
+  try {
+    await handleUpdate(messageUpdate(19, 'DNS泄露', { chat: { id: chatId, type: 'supergroup' } }), ctx.env, ctx.cfg);
+    assert.equal(ctx.stub.payloads('restrictChatMember').length, 0);
+    assert.equal(ctx.stub.payloads('sendMessage').length, 1, '提醒没有被瞒下来');
+  } finally {
+    restore();
+    ctx.stub.restore();
+    invalidatePermissionCache(chatId);
+  }
+});
+
+test('查不到目标身份时按普通成员处理（宁可尝试禁言）', async () => {
+  const ctx = makeCtx({ stubOptions: { targetMember: { status: 'member' } } });
+  const chatId = -103010;
+  const restore = silenceConsole();
+  try {
+    // targetMember 无 status 字段，模拟 getChatMember 返回残缺数据。
+    ctx.stub.state.targetMember = {};
+    await handleUpdate(messageUpdate(20, 'DNS泄露', { chat: { id: chatId, type: 'supergroup' } }), ctx.env, ctx.cfg);
+    assert.equal(ctx.stub.payloads('restrictChatMember').length, 1);
+    assert.equal(ctx.stub.payloads('sendMessage').length, 1);
   } finally {
     restore();
     ctx.stub.restore();

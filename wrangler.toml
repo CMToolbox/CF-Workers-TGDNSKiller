@@ -1,5 +1,5 @@
 #:schema node_modules/wrangler/config-schema.json
-name = "tgdns-killer"
+name = "cf-workers-tgdnskiller"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
 keep_vars = true
@@ -9,8 +9,8 @@ keep_vars = true
 enabled = true
 
 # D1 绑定，变量名必须与代码里的 env.DB 一致
-# 创建：npx wrangler d1 create tgdns-killer
-# 然后把返回的 database_id 替换到下面（当前为占位值，dry-run 也能通过）
+# 创建：npx wrangler d1 create dns_killer
+# 然后把返回的 database_id 替换到下面（当前已是线上 dns_killer 的真实值）
 [[d1_databases]]
 binding = "DB"
 database_name = "dns_killer"
@@ -35,7 +35,5 @@ BASE_MUTE_MINUTES = "5"
 MUTE_MAX_MINUTES = "0"
 # per-chat 权限检查结果缓存秒数，0 表示不缓存
 PERM_CACHE_TTL = "60"
-# 目标本身是管理员/群主时跳过
-EXEMPT_ADMINS = "true"
 # 是否也处理 edited_message（编辑消息可能绕过首次检查）
 WATCH_EDITS = "false"

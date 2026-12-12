@@ -44,7 +44,6 @@ const MAX_MUTE_MINUTES = 100000;
  * @property {number} baseMuteMinutes 第 1 次违规的基础禁言分钟数（之后翻倍）。
  * @property {number} muteMaxMinutes 单次额外上限，0 表示不限。
  * @property {number} permCacheTtlMs 权限检查缓存毫秒数，0 表示不缓存。
- * @property {boolean} exemptAdmins 是否豁免管理员/群主。
  * @property {boolean} watchEdits 是否处理 edited_message。
  * @property {string} noticeTemplate 提醒文案模板。
  * @property {string} webhookSecret 非空时校验 Telegram secret token。
@@ -222,7 +221,6 @@ export function loadConfig(env) {
     baseMuteMinutes: parseMinutes(pick(env, 'BASE_MUTE_MINUTES', DEFAULT_LADDER_BASE), Number(DEFAULT_LADDER_BASE), 1),
     muteMaxMinutes: parseMinutes(pick(env, 'MUTE_MAX_MINUTES', DEFAULT_MUTE_MAX), Number(DEFAULT_MUTE_MAX), 0),
     permCacheTtlMs: ttlSafe * 1000,
-    exemptAdmins: pickBool(env, 'EXEMPT_ADMINS', true),
     watchEdits: pickBool(env, 'WATCH_EDITS', false),
     noticeTemplate: pick(env, 'NOTICE_TEMPLATE', DEFAULT_NOTICE_TEMPLATE),
     webhookSecret: pickRaw(env, 'WEBHOOK_SECRET'),

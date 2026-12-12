@@ -18,6 +18,7 @@ Telegram 群组「DNS泄露」关键字拦截 Bot，纯 Cloudflare Workers + D1 
 | 能力 | 说明 |
 |---|---|
 | 权限自检 | 先 `getChatMember` 检查自己是否管理员且具备 `can_delete_messages` + `can_restrict_members`，不满足则**静默退出**（不发消息、不报错） |
+| 管理员自测 | 管理员/群主自己发命中消息时：**照删消息、照计数、照发提醒，只是不会被禁言**（Telegram 不允许禁言管理员），方便群主自验 1/2/3 个疗程的文案 |
 | 关键字命中 | 正则匹配 `message.text`（媒体消息用 `message.caption`），默认 `/DNS泄露/i`；正则非法/超长自动降级为字面量包含匹配 |
 | 翻倍禁言 | 当天第 1 次 5 分钟，之后每次翻倍：5 / 10 / 20 / 40 / 80 …（**不封顶**），上限是「本地当日 23:59:59」——禁言绝不跨日。计数维度 = 群 + 用户 + 本地日期，**次日自动归零**（D1 按天分行主键实现，无需定时任务） |
 | 提醒文案 | 显示名为可点链接（`tg://user?id=`），ID 用 `<code>` 包裹便于客户端点按复制；**疗程数 = 当日第几次犯病**（1/2/3/4…），与时长无关 |
@@ -72,7 +73,7 @@ npm install
 ### 2. 创建 D1 数据库
 
 ```bash
-npx wrangler d1 create tgdns-killer
+npx wrangler d1 create dns_killer
 ```
 
 把输出里的 `database_id` 填到 `wrangler.toml` 的 `[[d1_databases]]` 段（当前是占位 UUID）。
@@ -81,9 +82,9 @@ npx wrangler d1 create tgdns-killer
 
 ```bash
 # 线上库
-npx wrangler d1 execute tgdns-killer --remote --file=./migrations/0001_init.sql
+npx wrangler d1 execute dns_killer --remote --file=./migrations/0001_init.sql
 # 本地调试库
-npx wrangler d1 execute tgdns-killer --local --file=./migrations/0001_init.sql
+npx wrangler d1 execute dns_killer --local --file=./migrations/0001_init.sql
 ```
 
 ### 4. 写入密钥
@@ -102,14 +103,14 @@ npx wrangler secret put ADMIN            # 可选，需要 /admin 或浏览器�
 npx wrangler deploy
 ```
 
-假设得到 `https://tgdns-killer.<你的子域>.workers.dev`。
+假设得到 `https://cf-workers-tgdnskiller.<你的子域>.workers.dev`。
 
 ### 6. 注册 webhook
 
 **推荐：浏览器一键注册。** 若已设置 `ADMIN`（例如 `ADMIN=123456`），直接用手机或电脑浏览器打开：
 
 ```
-https://tgdns-killer.<子域>.workers.dev/123456
+https://cf-workers-tgdnskiller.<子域>.workers.dev/123456
 ```
 
 打开即完成 `setWebhook`，页面会回显注册地址、`pending_update_count` 与 `last_error_message`；
@@ -123,11 +124,11 @@ https://tgdns-killer.<子域>.workers.dev/123456
 等价的手动方式（脚本化运维用）：
 
 ```bash
-curl -X POST "https://tgdns-killer.<子域>.workers.dev/admin/set" \
+curl -X POST "https://cf-workers-tgdnskiller.<子域>.workers.dev/admin/set" \
   -H "X-Admin-Secret: $ADMIN"
 
 # 指定地址
-curl -X POST "https://tgdns-killer.<子域>.workers.dev/admin/set?url=https://example.com/webhook" \
+curl -X POST "https://cf-workers-tgdnskiller.<子域>.workers.dev/admin/set?url=https://example.com/webhook" \
   -H "X-Admin-Secret: $ADMIN"
 ```
 
@@ -159,7 +160,6 @@ curl "https://.../admin/del"  -H "X-Admin-Secret: $ADMIN"
 | `BASE_MUTE_MINUTES` | 否 | `5` | 第 1 次违规的禁言分钟数（正整数，非法回落 5）。之后每次翻倍 |
 | `MUTE_MAX_MINUTES` | 否 | `0` | 单次额外上限（分钟），`0` = 不限。实际上限仍受「本地当日 23:59:59」约束 |
 | `PERM_CACHE_TTL` | 否 | `60` | per-chat 权限检查结果缓存秒数，`0` 关闭缓存 |
-| `EXEMPT_ADMINS` | 否 | `true` | `true` 时目标若是管理员/群主则跳过（不计数、不禁言，仅日志） |
 | `WATCH_EDITS` | 否 | `false` | `true` 时 `edited_message` 也走同一流程 |
 | `NOTICE_TEMPLATE` | 否 | 见下 | 支持 `{user}` `{id}` `{reason}` `{courses}` `{minutes}` `{actual_minutes}` |
 | `WEBHOOK_SECRET` | 否 | 空 | 非空时校验 `X-Telegram-Bot-Api-Secret-Token`，不匹配直接 403 |
@@ -254,7 +254,7 @@ RETURNING count;
 
 ```bash
 cp .dev.vars.example .dev.vars       # 填入真实 BOT_TOKEN
-npx wrangler d1 execute tgdns-killer --local --file=./migrations/0001_init.sql
+npx wrangler d1 execute dns_killer --local --file=./migrations/0001_init.sql
 npx wrangler dev                     # 本地起服务，配合 ngrok/cloudflared 对外暴露
 
 npm run check                        # 所有 src 文件 node --check 语法校验
@@ -278,7 +278,7 @@ npm run dry-run                      # wrangler deploy --dry-run 打包校验（
 1. `/admin/info` 看 `last_error_message`；2. 确认 webhook URL 可达；3. 确认 Bot 是管理员且有「删除消息」「封禁用户」权限；4. `npx wrangler tail` 看日志（无权限时只会打一行 `no rights in chat ...`）。
 
 **提醒发出去了但没禁言？**
-不会出现：`restrictChatMember` 失败时只记 `console.error`、失效权限缓存，并**跳过**提醒。
+只有一种情况是正常的：**倒霉的人是管理员/群主** —— 代码会删消息、计数、发提醒，但跳过禁言（Telegram 不允许禁言管理员），日志里是 `privileged=true muted=false`。普通成员不会出现这种组合：`restrictChatMember` 失败时只记 `console.error`、失效权限缓存，并**跳过**提醒（不谎报）。
 
 **被禁言后立刻恢复？**
 检查群默认权限与 Bot 自身权限；代码已固定使用「独立权限」模式（`use_independent_chat_permissions: true` + 14 项权限全 `false`）。

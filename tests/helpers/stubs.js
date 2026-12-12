@@ -310,7 +310,6 @@ export function makeEnv(db, overrides = {}) {
     TZ_NAME: 'Asia/Shanghai',
     // 缓存置 0：让每个用例的权限检查互相独立。
     PERM_CACHE_TTL: '0',
-    EXEMPT_ADMINS: 'true',
     WATCH_EDITS: 'false',
     ...overrides,
   };
