@@ -60,11 +60,14 @@ test('默认值：BOT_TOKEN 缺省为空串，其余开关为安全默认', () =
   assert.equal(cfg.adminSecret, '');
 });
 
-test('默认值：提醒文案模板含 {user}/{id}/{reason}/{courses}', () => {
+test('默认值：提醒文案模板含 患者/诊断 与 {punish} 派生块', () => {
   const cfg = loadConfig({});
-  for (const placeholder of ['{user}', '{id}', '{reason}', '{courses}']) {
+  for (const placeholder of ['{user}', '{id}', '{reason}', '{punish}']) {
     assert.ok(cfg.noticeTemplate.includes(placeholder), `模板缺少 ${placeholder}：${cfg.noticeTemplate}`);
   }
+  assert.ok(cfg.noticeTemplate.includes('<b>患者</b>'), '患者标签应加粗');
+  assert.ok(cfg.noticeTemplate.includes('<b>诊断</b>'), '诊断标签应加粗');
+  assert.ok(!cfg.noticeTemplate.includes('🏥'), '已按需求移除接诊头行');
 });
 
 // ------------------------------------------------------------ 关键字匹配

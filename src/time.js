@@ -19,6 +19,9 @@ const dayFormatterCache = new Map();
 /** @type {Map<string, Intl.DateTimeFormat>} 墙钟时间 formatter 缓存。 */
 const wallClockFormatterCache = new Map();
 
+/** @type {Map<string, Intl.DateTimeFormat>} HH:MM formatter 缓存。 */
+const clockFormatterCache = new Map();
+
 /**
  * 取（并缓存）日期 formatter。
  *
@@ -158,6 +161,48 @@ export function unixSeconds(date) {
 }
 
 /**
+ * 取（并缓存）HH:MM formatter。用 en-GB + h23 拿 24 小时制，再自行拼装，
+ * 这样不受 locale 分隔符（有的地区用 "."）影响。
+ * @param {string} tzName IANA 时区名。
+ * @returns {Intl.DateTimeFormat} formatter。
+ */
+function getClockFormatter(tzName) {
+  const cached = clockFormatterCache.get(tzName);
+  if (cached !== undefined) return cached;
+
+  const options = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+  let formatter;
+  try {
+    formatter = new Intl.DateTimeFormat('en-GB', { ...options, timeZone: tzName });
+  } catch (err) {
+    formatter = new Intl.DateTimeFormat('en-GB', { ...options, timeZone: FALLBACK_TZ_NAME });
+  }
+  clockFormatterCache.set(tzName, formatter);
+  return formatter;
+}
+
+/**
+ * 把 unix 秒按指定时区渲染成 HH:MM（提醒文案里的“自动解禁时刻”）。
+ *
+ * 禁言已被截断在本地当日 23:59:59 以内，所以结果永远是当天时刻，不需要带日期。
+ * @param {number} unixSecondsValue unix 秒。
+ * @param {string} tzName IANA 时区名（非法时回退 Asia/Shanghai）。
+ * @returns {string} 形如 10:10 的 24 小时制时刻。
+ */
+export function formatClock(unixSecondsValue, tzName) {
+  const seconds = Number(unixSecondsValue);
+  const ms = (Number.isFinite(seconds) ? seconds : 0) * 1000;
+  const parts = getClockFormatter(tzName).formatToParts(new Date(ms));
+  let hour = '';
+  let minute = '';
+  for (const part of parts) {
+    if (part.type === 'hour') hour = part.value;
+    else if (part.type === 'minute') minute = part.value;
+  }
+  return `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+}
+
+/**
  * 计算第 count 次违规的理论禁言分钟数（翻倍，不封顶）。
  *
  * 5 / 10 / 20 / 40 / 80 / 160 …；指数封在 20 以内纯粹是防溢出，
@@ -181,11 +226,16 @@ export function getTierMinutes(count, baseMinutes = DEFAULT_BASE_MUTE_MINUTES, m
 }
 
 /**
- * 疗程数 = 当日违规序号（幽默口径，与时长、与截断都无关）。
- * @param {number} count 当日累计违规次数。
+ * 疗程数 = 理论分钟数 ÷ 每疗程分钟数（幽默口径：几个 5 分钟就是几个疗程）。
+ *
+ * 5/10/20/40 → 1/2/4/8；非 5 的倍数向下取整，且至少 1 个疗程。
+ * 这里的「疗程」与禁言时长是同一个量纲，与当日序号无关。
+ * @param {number} minutes 理论禁言分钟数。
+ * @param {number} [unit] 每个疗程的分钟数，缺省 5。
  * @returns {number} 疗程数，至少 1。
  */
-export function coursesForCount(count) {
-  const numericCount = Math.floor(Number(count));
-  return Math.max(1, Number.isFinite(numericCount) ? numericCount : 1);
+export function coursesFromMinutes(minutes, unit = 5) {
+  const safeUnit = Number.isFinite(Number(unit)) && Number(unit) > 0 ? Number(unit) : 5;
+  const safeMinutes = Number.isFinite(Number(minutes)) ? Number(minutes) : 0;
+  return Math.max(1, Math.floor(safeMinutes / safeUnit));
 }

@@ -9,7 +9,7 @@
 import { bumpViolation, claimUpdate } from './db.js';
 import { displayName, renderNotice } from './format.js';
 import { call, getBotId, tryDeleteMessage, tryRestrictMember } from './telegram.js';
-import { coursesForCount, dayEndSeconds, dayKey, getTierMinutes, unixSeconds } from './time.js';
+import { coursesFromMinutes, dayEndSeconds, dayKey, getTierMinutes, unixSeconds } from './time.js';
 
 /** 只有群组类会话才做管理动作。 */
 const GROUP_CHAT_TYPES = new Set(['group', 'supergroup']);
@@ -119,10 +119,10 @@ function resolveUntilTs(now, tierMinutes, nowDate, tzName) {
 }
 
 /** 发送患者提醒；失败只记日志。原消息已删除，绝不带 reply 参数。 */
-async function trySendNotice({ cfg, chatId, from, minutes, actualMinutes, courses }) {
+async function trySendNotice({ cfg, chatId, from, minutes, actualMinutes, courses, privileged, untilTs }) {
   const text = renderNotice({
-    template: cfg.noticeTemplate, userId: from.id, name: displayName(from),
-    reason: cfg.keyword.label, courses, minutes, actualMinutes,
+    template: cfg.noticeTemplate, userId: from.id, name: displayName(from), reason: cfg.keyword.label,
+    courses, minutes, actualMinutes, privileged, untilTs, tzName: cfg.tzName,
   });
   try {
     await call(cfg.botToken, 'sendMessage', {
@@ -224,7 +224,7 @@ export async function handleUpdate(update, env, cfg) {
     });
     // 时长按当日序号翻倍（5/10/20/40…），疗程数就是序号本身，两者口径不同。
     const tierMinutes = getTierMinutes(count, cfg.baseMuteMinutes, cfg.muteMaxMinutes);
-    const courses = coursesForCount(count);
+    const courses = coursesFromMinutes(tierMinutes, cfg.baseMuteMinutes);
     const untilTs = resolveUntilTs(now, tierMinutes, nowDate, cfg.tzName);
     const actualMinutes = Math.max(1, Math.round((untilTs - now) / 60));
 
@@ -239,7 +239,7 @@ export async function handleUpdate(update, env, cfg) {
       }
       muted = true;
     }
-    await trySendNotice({ cfg, chatId, from, minutes: tierMinutes, actualMinutes, courses });
+    await trySendNotice({ cfg, chatId, from, minutes: tierMinutes, actualMinutes, courses, privileged, untilTs });
     console.log(
       `[moderation] chat=${chatId} user=${userId} day=${day} count=${count} tier=${tierMinutes}min ` +
         `actual=${actualMinutes}min until=${untilTs} privileged=${privileged} muted=${muted}`,

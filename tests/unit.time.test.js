@@ -175,33 +175,30 @@ test('getTierMinutes：超大 count 不溢出为 Infinity/NaN', () => {
   }
 });
 
-// ------------------------------------------------------- coursesForCount
+// ------------------------------------------------------- coursesFromMinutes
 
-test('coursesForCount：疗程数 = 当日违规序号 1/2/3/4/12', () => {
-  const coursesForCount = requireFn('coursesForCount');
-  assert.equal(coursesForCount(1), 1);
-  assert.equal(coursesForCount(2), 2);
-  assert.equal(coursesForCount(3), 3);
-  assert.equal(coursesForCount(4), 4);
-  assert.equal(coursesForCount(12), 12);
+test('coursesFromMinutes：5/10/20/40/160 分钟 → 1/2/4/8/32 个疗程', () => {
+  const coursesFromMinutes = requireFn('coursesFromMinutes');
+  assert.equal(coursesFromMinutes(5), 1);
+  assert.equal(coursesFromMinutes(10), 2);
+  assert.equal(coursesFromMinutes(20), 4);
+  assert.equal(coursesFromMinutes(40), 8);
+  assert.equal(coursesFromMinutes(160), 32);
 });
 
-test('coursesForCount：与禁言时长、与当日截断都无关', () => {
-  const coursesForCount = requireFn('coursesForCount');
-  // 第 1..4 次的疗程数恒等于序号，不随时长翻倍而变化（第 4 次是 4，不是 8）
-  const courses = [1, 2, 3, 4].map((n) => coursesForCount(n));
-  assert.deepEqual(courses, [1, 2, 3, 4]);
-  // 23:40 的第 4 次：理论 40 分钟但实际只禁到 23:59:59，文案仍是第 4 个疗程
-  assert.equal(coursesForCount(4), 4);
+test('coursesFromMinutes：非 5 的倍数向下取整，非法/非正输入至少 1 个疗程', () => {
+  const coursesFromMinutes = requireFn('coursesFromMinutes');
+  assert.equal(coursesFromMinutes(7), 1);
+  assert.equal(coursesFromMinutes(14), 2);
+  assert.equal(coursesFromMinutes(0), 1);
+  assert.equal(coursesFromMinutes(-10), 1);
+  assert.equal(coursesFromMinutes(Number.NaN), 1);
 });
 
-test('coursesForCount：非正数/非法输入至少 1 个疗程', () => {
-  const coursesForCount = requireFn('coursesForCount');
-  assert.equal(coursesForCount(0), 1);
-  assert.equal(coursesForCount(-10), 1);
-  assert.equal(coursesForCount(Number.NaN), 1);
-  assert.equal(coursesForCount(undefined), 1);
-  // 数字字符串经 Number 强转后按数值处理（'abc' 这类无法解析的才回落 1）。
-  assert.equal(coursesForCount('3'), 3);
-  assert.equal(coursesForCount('abc'), 1);
+test('coursesFromMinutes：支持自定义每疗程分钟数与字符串入参', () => {
+  const coursesFromMinutes = requireFn('coursesFromMinutes');
+  assert.equal(coursesFromMinutes(12, 3), 4);
+  assert.equal(coursesFromMinutes(6, 1), 6);
+  assert.equal(coursesFromMinutes('40'), 8);
+  assert.equal(coursesFromMinutes(40, 0), 8, 'unit=0 回落默认 5');
 });

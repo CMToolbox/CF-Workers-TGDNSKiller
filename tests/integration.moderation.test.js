@@ -36,15 +36,42 @@ const NOW_2340 = sec('2026-12-13T15:40:00Z');
 /** 上海 2026-12-13 当天 23:59:59。 */
 const DAY_END = sec('2026-12-13T15:59:59Z');
 
+/** 把 unix 秒按东八区渲染成 HH:MM（集成测试固定用 Asia/Shanghai）。 */
+function clock(unixSec) {
+  const date = new Date((unixSec + 8 * 3600) * 1000);
+  return `${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')}`;
+}
+
 /**
- * 期望的患者提醒文案（规格原文）。
- * @param {number} courses 疗程数。
- * @returns {string} 两行文案。
+ * 期望的患者提醒文案（普通成员，默认模板）。
+ * @param {number} courses 疗程数（理论分钟 ÷ 5）。
+ * @param {{minutes?: number, until?: string, base?: number}} [opts] 覆盖项。
+ * @returns {string} 四行文案。
  */
-function notice(courses) {
+function notice(courses, opts = {}) {
+  const minutes = opts.minutes ?? courses * 5;
+  const until = opts.until ?? clock((opts.base ?? NOW_10AM) + minutes * 60);
   return (
-    '患者: <a href="tg://user?id=100000001">Alice Wu</a>(<code>100000001</code>)\n' +
-    `因DNS泄露犯病，禁言${courses}个疗程`
+    `👤 <b>患者</b>: <a href="tg://user?id=${TARGET_USER.id}">Alice Wu</a>(<code>${TARGET_USER.id}</code>)\n` +
+    '📋 <b>诊断</b>: 急性 DNS泄露 综合征\n' +
+    `💊 <b>处方</b>: 禁言${courses}个疗程\n` +
+    `⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`
+  );
+}
+
+/**
+ * 期望的患者提醒文案（管理员/群主，不禁言）。
+ * @param {number} courses 疗程数。
+ * @param {{minutes?: number}} [opts] 覆盖项。
+ * @returns {string} 四行文案。
+ */
+function noticeAdmin(courses, opts = {}) {
+  const minutes = opts.minutes ?? courses * 5;
+  return (
+    `👤 <b>患者</b>: <a href="tg://user?id=${TARGET_USER.id}">Alice Wu</a>(<code>${TARGET_USER.id}</code>)\n` +
+    '📋 <b>诊断</b>: 急性 DNS泄露 综合征\n' +
+    '💊 <b>处方</b>: 记入病案，免予禁言\n' +
+    `⏱ <b>疗程</b>: 本应${courses}个疗程（${minutes}分钟）`
   );
 }
 
@@ -138,7 +165,7 @@ test('命中三连：5 / 10 / 20 分钟，疗程依次 1 / 2 / 3', async (t) => 
   );
 
   const notices = ctx.stub.payloads('sendMessage').map((p) => p.text);
-  assert.deepEqual(notices, [notice(1), notice(2), notice(3)], '疗程数 = 当日序号，不按分钟换算');
+  assert.deepEqual(notices, [notice(1), notice(2), notice(4)], '疗程数 = 理论分钟 ÷ 5：5/10/20 → 1/2/4');
 
   for (const payload of ctx.stub.payloads('sendMessage')) {
     assert.equal(payload.parse_mode, 'HTML');
@@ -159,7 +186,7 @@ test('第 4 次：理论 40 分钟（不封顶）', async (t) => {
 
   const restrict = ctx.stub.last('restrictChatMember');
   assert.equal(restrict.until_date, NOW_10AM + 40 * 60, '第 4 次必须是 40 分钟，不能封顶在 20 分钟');
-  assert.equal(ctx.stub.last('sendMessage').text, notice(4));
+  assert.equal(ctx.stub.last('sendMessage').text, notice(8));
 });
 
 // ------------------------------------------------ 2. 当日 23:59:59 截断
@@ -181,7 +208,7 @@ test('23:40 的第 4 次：until_date 截断到当天 23:59:59，但文案仍写
   assert.notEqual(restricts[3].until_date, NOW_2340 + 40 * 60, '不得按 now+2400 直算');
 
   const notices = ctx.stub.payloads('sendMessage').map((p) => p.text);
-  assert.equal(notices[3], notice(4), '疗程数 = 当日序号（第 4 次 = 4 个疗程），不随截断变化');
+  assert.equal(notices[3], notice(8, { until: '23:59' }), '40 分钟 → 8 个疗程，不随截断变化');
 });
 
 test('文案三口径分离：{minutes}=理论 40 / {actual_minutes}=实际 20 / {courses}=序号 4', async (t) => {
@@ -196,7 +223,7 @@ test('文案三口径分离：{minutes}=理论 40 / {actual_minutes}=实际 20 /
   const text = ctx.stub.last('sendMessage').text;
   assert.equal(
     text,
-    '<a href="tg://user?id=100000001">Alice Wu</a>|40|20|4|DNS泄露',
+    '<a href="tg://user?id=100000001">Alice Wu</a>|40|20|8|DNS泄露',
     `理论分钟 / 实际分钟 / 序号的取值不符合规格：${text}`,
   );
 });
@@ -214,8 +241,8 @@ test('MUTE_MAX_MINUTES=12：第 3 次理论 20 分钟被限到 12 分钟，疗�
   );
   assert.deepEqual(
     ctx.stub.payloads('sendMessage').map((p) => p.text),
-    [notice(1), notice(2), notice(3)],
-    '限幅不改变疗程序号',
+    [notice(1), notice(2), notice(2, { minutes: 12, until: '10:12' })],
+    '限幅会改变分钟数，因而疗程按 12/5=2 计',
   );
 });
 
@@ -374,12 +401,12 @@ test('目标是管理员/群主：删消息 + 发提醒，但不调用禁言', a
 
     assert.equal(ctx.stub.count('deleteMessage'), 1, `目标为 ${status} 时仍应删除消息`);
     assert.equal(ctx.stub.count('restrictChatMember'), 0, `目标为 ${status} 时不得尝试禁言（Telegram 会 400）`);
-    assert.equal(ctx.stub.last('sendMessage').text, notice(1), `目标为 ${status} 时提醒照发`);
+    assert.equal(ctx.stub.last('sendMessage').text, noticeAdmin(1), `目标为 ${status} 时提醒照发（管理员文案）`);
     assert.equal(ctx.db.__violations.size, 1, '管理员命中也要计数，否则无法自测疗程数');
   }
 });
 
-test('管理员三连命中：疗程依次 1/2/3，且全程零次禁言', async (t) => {
+test('管理员三连命中：疗程依次 1/2/4，且全程零次禁言', async (t) => {
   const ctx = setup(t, {
     stub: { botMember: { status: 'creator' }, targetMember: { status: 'creator' } },
   });
@@ -392,8 +419,8 @@ test('管理员三连命中：疗程依次 1/2/3，且全程零次禁言', async
   assert.equal(ctx.stub.count('deleteMessage'), 3);
   assert.deepEqual(
     ctx.stub.payloads('sendMessage').map((p) => p.text),
-    [notice(1), notice(2), notice(3)],
-    '疗程数 = 当日序号，管理员照常累加',
+    [noticeAdmin(1), noticeAdmin(2), noticeAdmin(4)],
+    '管理员不写禁言，但疗程按分钟 ÷ 5 照算',
   );
 });
 
@@ -407,7 +434,7 @@ test('已移除的 EXEMPT_ADMINS 变量不再有任何效果', async (t) => {
 
   assert.equal(ctx.stub.count('deleteMessage'), 1, '旧变量为 false 也照删');
   assert.equal(ctx.stub.count('restrictChatMember'), 0, '旧变量为 false 也不禁言管理员');
-  assert.equal(ctx.stub.last('sendMessage').text, notice(1), '旧变量不影响提醒');
+  assert.equal(ctx.stub.last('sendMessage').text, noticeAdmin(1), '旧变量不影响提醒');
 });
 
 // ------------------------------------------------ 7. 失败容错

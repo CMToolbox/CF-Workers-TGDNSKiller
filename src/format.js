@@ -6,6 +6,22 @@
  * 返回 "can't parse entities" 导致提醒发不出去）。
  */
 
+import { formatClock } from './time.js';
+
+/** 时区兜底值（与 config / time 保持一致）。 */
+const FALLBACK_TZ_NAME = 'Asia/Shanghai';
+
+/**
+ * 默认提醒模板：门诊病历风格（四行）。
+ *
+ * 只在两处定义一次（config.js 从这里 import），避免“默认值漂移”。
+ * {reason} 出现两次（诊断行 + 派生 {punish} 里的说明），fillTemplate 一次扫描即可替换，
+ * 且值已转义，名字里带 { 或 < 都不会出问题。
+ */
+export const DEFAULT_NOTICE_TEMPLATE = `👤 <b>患者</b>: {user}(<code>{id}</code>)
+📋 <b>诊断</b>: 急性 {reason} 综合征
+{punish}`;
+
 /** HTML 实体映射表。 */
 const HTML_ENTITIES = {
   '&': '&amp;',
@@ -71,21 +87,46 @@ function fillTemplate(template, values) {
 /**
  * 渲染“患者提醒”文案。
  *
- * {minutes} 是理论分钟数（本档应禁多久），{actual_minutes} 是实际生效分钟数
- * （被本地日界截断后可能更短），{courses} 是当日违规序号。三者口径不同，
- * 特意拆开以免运维在自定义模板里混用。
+ * 三个口径务必分清：{minutes} 是**理论**分钟数（本档应禁多久），
+ * {actual_minutes} 是被本地日界截断后**实际**生效的分钟数，{courses} 是疗程数
+ * （= 理论分钟 ÷ 基础分钟，5/10/20 → 1/2/4）。
+ * {action} / {punish} / {until} 是为了默认卡片模板新增的派生占位符，
+ * 旧的 {user}{id}{reason}{courses}{minutes}{actual_minutes} 全部继续可用。
  * @param {Object} params 参数。
  * @param {string} params.template NOTICE_TEMPLATE 模板。
  * @param {number} params.userId 目标用户 ID。
  * @param {string} params.name 目标用户显示名（未转义）。
  * @param {string} params.reason 病因文字（通常取关键字）。
- * @param {number} params.courses 疗程数（= 当日违规序号）。
+ * @param {number} params.courses 疗程数（理论分钟 ÷ 基础分钟）。
  * @param {number} params.minutes 理论禁言分钟数。
  * @param {number} [params.actualMinutes] 实际生效分钟数。
+ * @param {boolean} [params.privileged] 目标是否管理员/群主（免禁言）。
+ * @param {number} [params.untilTs] 解禁时刻的绝对 unix 秒。
+ * @param {string} [params.tzName] 渲染 {until} 用的时区。
  * @returns {string} 可直接以 parse_mode=HTML 发送的文本。
  */
-export function renderNotice({ template, userId, name, reason, courses, minutes, actualMinutes }) {
+export function renderNotice({
+  template,
+  userId,
+  name,
+  reason,
+  courses,
+  minutes,
+  actualMinutes,
+  privileged = false,
+  untilTs = 0,
+  tzName = FALLBACK_TZ_NAME,
+}) {
   const actual = actualMinutes === undefined ? minutes : actualMinutes;
+  const until = Number.isFinite(Number(untilTs)) && Number(untilTs) > 0 ? formatClock(Number(untilTs), tzName) : '';
+
+  // {action}：一句话说明这次做了什么；管理员场景明确“免住院”，避免看起来像漏了禁言。
+  const action = privileged ? '已删除消息，本院职工免住院' : '已删除消息并强制住院';
+  // {punish}：两行处方。管理员不禁言，所以不写“禁言”，而是记入病案 + 标注本应几个疗程。
+  const punish = privileged
+    ? `💊 <b>处方</b>: 记入病案，免予禁言\n⏱ <b>疗程</b>: 本应${courses}个疗程（${minutes}分钟）`
+    : `💊 <b>处方</b>: 禁言${courses}个疗程\n⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`;
+
   const values = {
     user: userMention(userId, name),
     id: String(Math.trunc(Number(userId)) || 0),
@@ -93,6 +134,9 @@ export function renderNotice({ template, userId, name, reason, courses, minutes,
     courses: String(courses),
     minutes: String(minutes),
     actual_minutes: String(actual),
+    action,
+    punish,
+    until,
   };
   return fillTemplate(template, values);
 }

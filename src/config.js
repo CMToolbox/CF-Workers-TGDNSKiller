@@ -7,6 +7,8 @@
  * 决定是否返回 500，避免整个 webhook 崩溃。
  */
 
+import { DEFAULT_NOTICE_TEMPLATE } from './format.js';
+
 /** 对外展示的版本号（状态页 / healthz 共用）。 */
 export const VERSION = '1.0.0';
 
@@ -16,8 +18,6 @@ const DEFAULT_TZ = 'Asia/Shanghai';
 const DEFAULT_LADDER_BASE = '5';
 const DEFAULT_MUTE_MAX = '0';
 const DEFAULT_PERM_TTL_SECONDS = '60';
-const DEFAULT_NOTICE_TEMPLATE =
-  '患者: {user}(<code>{id}</code>)\n因{reason}犯病，禁言{courses}个疗程';
 
 /** 正则 flags 白名单：只放行无状态的 i/u/s，避免 g/y 带来的 lastIndex 副作用。 */
 const ALLOWED_FLAGS = 'ius';

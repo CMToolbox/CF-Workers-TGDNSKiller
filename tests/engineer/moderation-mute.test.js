@@ -11,7 +11,7 @@ import { bumpViolation } from '../../src/db.js';
 import { handleUpdate, invalidatePermissionCache } from '../../src/moderation.js';
 import { dayEndSeconds, getTierMinutes } from '../../src/time.js';
 import { silenceConsole } from './helpers/harness.mjs';
-import { makeCtx, messageUpdate } from './helpers/fixtures.mjs';
+import { makeCtx, messageUpdate, noticeNormal } from './helpers/fixtures.mjs';
 
 /** 上海时间 2025-04-01 10:00（离日界很远，不会触发截断）。 */
 const MORNING_MS = Date.parse('2025-04-01T02:00:00Z');
@@ -53,7 +53,7 @@ test('getTierMinutes 翻倍不封顶，且指数防溢出', () => {
   assert.equal(getTierMinutes(3, 5, 0), 20, 'max=0 表示不限');
 });
 
-test('时长按当日序号翻倍，疗程数就是序号（10:00 场景）', async (t) => {
+test('时长按当日序号翻倍，疗程数 = 理论分钟 ÷ 5（10:00 场景）', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: MORNING_MS });
   const ctx = makeCtx();
   const chatId = -102001;
@@ -72,11 +72,13 @@ test('时长按当日序号翻倍，疗程数就是序号（10:00 场景）', as
 
     const notices = ctx.stub.payloads('sendMessage');
     expectedTiers.forEach((tier, index) => {
-      assert.match(notices[index].text, new RegExp(`禁言${index + 1}个疗程$`), `第 ${index + 1} 次文案`);
+      assert.match(notices[index].text, new RegExp(`禁言${[1, 2, 4, 8, 16][index]}个疗程`), `第 ${index + 1} 次文案`);
     });
-    // 第 4 次 40 分钟但文案是 4 个疗程，证明疗程不再由时长推导。
-    assert.match(notices[3].text, /禁言4个疗程$/);
-    assert.doesNotMatch(notices[3].text, /禁言8个疗程/);
+    // 第 4 次 40 分钟 → 8 个疗程，证明疗程由时长 ÷ 5 推导。
+    assert.match(notices[3].text, /禁言8个疗程/);
+    assert.doesNotMatch(notices[3].text, /禁言4个疗程/);
+    // 第 2 次整段逐字校验：10 分钟 → 10:10 解禁。
+    assert.equal(notices[1].text, noticeNormal({ courses: 2, minutes: 10, until: '10:10' }), '整段卡片文案逐字一致');
   } finally {
     restore();
     ctx.stub.restore();
@@ -84,7 +86,7 @@ test('时长按当日序号翻倍，疗程数就是序号（10:00 场景）', as
   }
 });
 
-test('23:40 的第 4 次被截到当日 23:59:59，但文案仍写 4 个疗程', async (t) => {
+test('23:40 的第 4 次被截到当日 23:59:59，但文案仍写 8 个疗程', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: LATE_NIGHT_MS });
   const ctx = makeCtx();
   const chatId = -102002;
@@ -108,7 +110,7 @@ test('23:40 的第 4 次被截到当日 23:59:59，但文案仍写 4 个疗程',
     assert.equal(payload.until_date, dayEndSeconds(new Date(LATE_NIGHT_MS), 'Asia/Shanghai'));
 
     const notice = ctx.stub.payloads('sendMessage')[0];
-    assert.match(notice.text, /禁言4个疗程$/, '疗程按序号，不按截断后的实际时长');
+    assert.match(notice.text, /禁言8个疗程/, '疗程按理论分钟 ÷ 5，不按截断后的实际时长');
   } finally {
     restore();
     ctx.stub.restore();
@@ -136,7 +138,7 @@ test('剩余不足 60 秒时抬到 now+60，绝不产生永久禁言（23:59:30 
   }
 });
 
-test('MUTE_MAX_MINUTES 参与限幅，但不改变疗程序号', async (t) => {
+test('MUTE_MAX_MINUTES 参与限幅，疗程按限幅后 12/5=2 计', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: MORNING_MS });
   const ctx = makeCtx({ envOverrides: { BASE_MUTE_MINUTES: '5', MUTE_MAX_MINUTES: '12' } });
   const chatId = -102004;
@@ -147,7 +149,7 @@ test('MUTE_MAX_MINUTES 参与限幅，但不改变疗程序号', async (t) => {
     const minutes = ctx.stub.payloads('restrictChatMember').map((p) => (p.until_date - now) / 60);
     assert.deepEqual(minutes, [5, 10, 12], '第 3 次理论 20 分钟被限到 12');
     const notices = ctx.stub.payloads('sendMessage');
-    assert.match(notices[2].text, /禁言3个疗程$/);
+    assert.match(notices[2].text, /禁言2个疗程/);
   } finally {
     restore();
     ctx.stub.restore();
@@ -192,7 +194,7 @@ test('跨天后计数归零，回到基础时长与 1 个疗程', async (t) => {
 
     const now = Math.floor(MORNING_MS / 1000);
     assert.equal(ctx.stub.payloads('restrictChatMember')[0].until_date, now + 300, '跨天回到 5 分钟');
-    assert.match(ctx.stub.payloads('sendMessage')[0].text, /禁言1个疗程$/);
+    assert.match(ctx.stub.payloads('sendMessage')[0].text, /禁言1个疗程/);
   } finally {
     restore();
     ctx.stub.restore();
@@ -210,7 +212,7 @@ test('RETURNING 为空回退查询时仍按序号翻倍', async (t) => {
     const now = Math.floor(MORNING_MS / 1000);
     const minutes = ctx.stub.payloads('restrictChatMember').map((p) => (p.until_date - now) / 60);
     assert.deepEqual(minutes, [5, 10, 20]);
-    assert.match(ctx.stub.payloads('sendMessage')[2].text, /禁言3个疗程$/);
+    assert.match(ctx.stub.payloads('sendMessage')[2].text, /禁言4个疗程/);
   } finally {
     restore();
     ctx.stub.restore();
@@ -218,7 +220,7 @@ test('RETURNING 为空回退查询时仍按序号翻倍', async (t) => {
   }
 });
 
-test('自定义模板可用 {minutes} 理论值、{actual_minutes} 实际值与 {courses} 序号', async (t) => {
+test('自定义模板可用 {minutes} 理论值、{actual_minutes} 实际值与 {courses} 疗程数', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: LATE_NIGHT_MS });
   const ctx = makeCtx({
     envOverrides: { NOTICE_TEMPLATE: '{user}|{courses}|{minutes}|{actual_minutes}|{reason}' },
@@ -240,7 +242,7 @@ test('自定义模板可用 {minutes} 理论值、{actual_minutes} 实际值与 
 
     const text = ctx.stub.payloads('sendMessage')[0].text;
     // 理论 40 分钟，23:40 触发被截到 23:59:59（约 20 分钟），序号 4。
-    assert.equal(text, '<a href="tg://user?id=100000001">Alice Wu</a>|4|40|20|DNS泄露');
+    assert.equal(text, '<a href="tg://user?id=100000001">Alice Wu</a>|8|40|20|DNS泄露');
   } finally {
     restore();
     ctx.stub.restore();

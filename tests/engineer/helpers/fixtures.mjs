@@ -91,3 +91,50 @@ export function callWorker(path, env, init = {}) {
 export function callAdmin(path, env, init = {}) {
   return callWorker(path, env, { ...init, headers: { 'X-Admin-Secret': ADMIN_VALUE, ...(init.headers ?? {}) } });
 }
+
+/** 默认病因文案（默认模板里 {reason} 取 KEYWORD_PATTERN 原文）。 */
+export const DEFAULT_REASON = 'DNS泄露';
+
+/**
+ * 普通成员命中的期望文案（与 format.js 的默认模板逐字对应）。
+ *
+ * 集中在这里，避免十几个用例手写多行 emoji 字符串导致相互抄错。
+ * @param {Object} p 参数。
+ * @param {number} p.courses 当日序号（疗程数）。
+ * @param {number} p.minutes 理论禁言分钟数。
+ * @param {string} p.until 解禁时刻 HH:MM。
+ * @param {string} [p.name] 显示名。
+ * @param {number} [p.id] 用户 ID。
+ * @param {string} [p.reason] 病因文案。
+ * @returns {string} 期望的 HTML 文案。
+ */
+export function noticeNormal({ courses, minutes, until, name = 'Alice Wu', id = OWNER_ID, reason = DEFAULT_REASON }) {
+  return (
+    `👤 <b>患者</b>: <a href="tg://user?id=${id}">${name}</a>(<code>${id}</code>)\n` +
+    `📋 <b>诊断</b>: 急性 ${reason} 综合征\n` +
+    `💊 <b>处方</b>: 禁言${courses}个疗程\n` +
+    `⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`
+  );
+}
+
+/**
+ * 管理员/群主命中的期望文案：不写“禁言”，改为记入病案 + 标注本应几个疗程。
+ * @param {Object} p 参数。
+ * @param {number} p.courses 疗程数（理论分钟 ÷ 基础分钟）。
+ * @param {number} [p.minutes] 理论分钟数，缺省按 courses*5 推算。
+ * @param {string} [p.name] 显示名。
+ * @param {number} [p.id] 用户 ID。
+ * @param {string} [p.reason] 诊断里的病因文案。
+ * @returns {string} 期望的 HTML 文案。
+ */
+export function noticeAdmin({ courses, minutes = courses * 5, name = 'Alice Wu', id = OWNER_ID, reason = DEFAULT_REASON }) {
+  return (
+    `👤 <b>患者</b>: <a href="tg://user?id=${id}">${name}</a>(<code>${id}</code>)\n` +
+    `📋 <b>诊断</b>: 急性 ${reason} 综合征\n` +
+    `💊 <b>处方</b>: 记入病案，免予禁言\n` +
+    `⏱ <b>疗程</b>: 本应${courses}个疗程（${minutes}分钟）`
+  );
+}
+
+/** 测试常用冻结时刻：上海时间 2025-04-03（周四）10:00。 */
+export const THURSDAY_10AM_MS = Date.parse('2025-04-03T02:00:00Z');

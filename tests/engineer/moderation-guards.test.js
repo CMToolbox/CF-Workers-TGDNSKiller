@@ -9,7 +9,7 @@ import test from 'node:test';
 
 import { hasModerationRights, handleUpdate, invalidatePermissionCache } from '../../src/moderation.js';
 import { silenceConsole } from './helpers/harness.mjs';
-import { OWNER_ID, actionMethods, makeCtx, messageUpdate } from './helpers/fixtures.mjs';
+import { THURSDAY_10AM_MS, actionMethods, makeCtx, messageUpdate, noticeAdmin, noticeNormal } from './helpers/fixtures.mjs';
 
 test('hasModerationRights 权限真值表', () => {
   assert.equal(hasModerationRights({ status: 'creator' }), true);
@@ -22,7 +22,8 @@ test('hasModerationRights 权限真值表', () => {
   assert.equal(hasModerationRights(undefined), false);
 });
 
-test('命中后的调用顺序：删消息 → 禁言 → 提醒', async () => {
+test('命中后的调用顺序：删消息 → 禁言 → 提醒', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: THURSDAY_10AM_MS });
   const ctx = makeCtx();
   const chatId = -103001;
   const restore = silenceConsole();
@@ -34,10 +35,9 @@ test('命中后的调用顺序：删消息 → 禁言 → 提醒', async () => {
     assert.deepEqual(notice.link_preview_options, { is_disabled: true });
     assert.equal(notice.reply_parameters, undefined, '不得引用已删除的消息');
     assert.equal(notice.reply_to_message_id, undefined);
-    assert.equal(
-      notice.text,
-      `患者: <a href="tg://user?id=${OWNER_ID}">Alice Wu</a>(<code>${OWNER_ID}</code>)\n因DNS泄露犯病，禁言1个疗程`,
-    );
+    // 周四 10:00 第 1 次 → 5 分钟 → 10:05 解禁；整段文案逐字比对。
+    assert.equal(notice.text, noticeNormal({ courses: 1, minutes: 5, until: '10:05' }));
+    assert.match(notice.text, /^👤 <b>患者<\/b>/, '首行是加粗的患者标签');
   } finally {
     restore();
     ctx.stub.restore();
@@ -105,7 +105,9 @@ test('目标是群主(creator)：删消息 + 计数 + 提醒，但不禁言', as
     assert.equal(ctx.stub.payloads('restrictChatMember').length, 0, '绝不尝试禁言管理员（Telegram 会 400）');
     const notices = ctx.stub.payloads('sendMessage');
     assert.equal(notices.length, 1, '管理员照收提醒');
-    assert.match(notices[0].text, /禁言1个疗程$/);
+    // 管理员文案：不写「禁言」，改为「记入病案」+ 本应几个疗程。
+    assert.equal(notices[0].text, noticeAdmin({ courses: 1 }));
+    assert.match(notices[0].text, /本应1个疗程/);
     assert.equal(ctx.env.DB.__violations.size, 1, '管理员也计数，否则测不出疗效序号');
   } finally {
     restore();
@@ -123,7 +125,7 @@ test('目标是管理员(administrator)：同样删消息 + 提醒 + 不禁言',
 
     assert.deepEqual(actionMethods(ctx.stub), ['deleteMessage', 'sendMessage']);
     assert.equal(ctx.stub.payloads('restrictChatMember').length, 0);
-    assert.match(ctx.stub.payloads('sendMessage')[0].text, /禁言1个疗程$/);
+    assert.equal(ctx.stub.payloads('sendMessage')[0].text, noticeAdmin({ courses: 1 }));
   } finally {
     restore();
     ctx.stub.restore();
@@ -143,7 +145,7 @@ test('管理员连发 3 条：疗程依次 1 / 2 / 3，始终不禁言', async (
     const notices = ctx.stub.payloads('sendMessage');
     assert.equal(notices.length, 3);
     ['1', '2', '3'].forEach((n, index) => {
-      assert.match(notices[index].text, new RegExp(`禁言${n}个疗程$`), `第 ${index + 1} 次文案应为 ${n} 个疗程`);
+      assert.equal(notices[index].text, noticeAdmin({ courses: [1, 2, 4][index] }), `第 ${index + 1} 次应为 ${[1, 2, 4][index]} 个疗程`);
     });
     assert.equal(ctx.stub.payloads('restrictChatMember').length, 0, '三次都不禁言');
     assert.equal(ctx.stub.payloads('deleteMessage').length, 3, '三次都删消息');
