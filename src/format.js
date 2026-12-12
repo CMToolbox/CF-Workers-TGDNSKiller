@@ -124,8 +124,8 @@ export function renderNotice({
   const action = privileged ? '已删除消息，本院职工免住院' : '已删除消息并强制住院';
   // {punish}：两行处方。管理员不禁言，所以不写“禁言”，而是记入病案 + 标注本应几个疗程。
   const punish = privileged
-    ? `💊 <b>处方</b>: 记入病案，免予禁言\n⏱ <b>疗程</b>: 本应${courses}个疗程（${minutes}分钟）`
-    : `💊 <b>处方</b>: 禁言${courses}个疗程\n⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`;
+    ? `💊 <b>医嘱</b>: 记入病案，免予禁言\n⏱ <b>疗程</b>: 本应${courses}个疗程（${minutes}分钟）`
+    : `💊 <b>医嘱</b>: 禁言${courses}个疗程\n⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`;
 
   const values = {
     user: userMention(userId, name),
