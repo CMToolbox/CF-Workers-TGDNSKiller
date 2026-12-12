@@ -1,0 +1,19 @@
+# 本地开发用：复制为 .dev.vars 后填入真实值（该文件已被 .gitignore 忽略）
+#   cp .dev.vars.example .dev.vars
+# 线上部署请使用 wrangler secret put，切勿写入 wrangler.toml
+
+# 必填：BotFather 给出的 Token（变量名严格大写）
+BOT_TOKEN=1234567890:AAExampleTokenReplaceMe
+
+# 可选：非空时校验 Telegram 请求头 X-Telegram-Bot-Api-Secret-Token
+WEBHOOK_SECRET=
+
+# 可选：非空时生效，两个用途
+#   1) /admin/* 鉴权（请求头 X-Admin-Secret 或 ?secret=）
+#   2) 浏览器直接访问 /<ADMIN 的值> 即自动注册 webhook（ADMIN=123456 → 打开 /123456）
+# 不要设成 healthz / admin / webhook / tg（会与保留路由冲突）
+ADMIN=change-me
+
+# 可选：覆盖 wrangler.toml [vars] 里的时长规则（本地调试用）
+# BASE_MUTE_MINUTES=5
+# MUTE_MAX_MINUTES=0

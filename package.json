@@ -1,0 +1,19 @@
+{
+  "name": "cf-workers-tgdnskiller",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram 群组 DNS 泄露关键字拦截 Bot（Cloudflare Workers + D1）",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "dry-run": "wrangler deploy --dry-run --outdir=.wrangler/dry",
+    "check": "node --check src/index.js && node --check src/config.js && node --check src/telegram.js && node --check src/moderation.js && node --check src/db.js && node --check src/format.js && node --check src/time.js && node --check src/webhooksetup.js && node --check src/statuspage.js",
+    "test": "node --test \"tests/**/*.test.js\"",
+    "db:init": "wrangler d1 execute tgdns-killer --remote --file=./migrations/0001_init.sql",
+    "db:init:local": "wrangler d1 execute tgdns-killer --local --file=./migrations/0001_init.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  }
+}
