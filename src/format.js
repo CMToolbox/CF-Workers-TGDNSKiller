@@ -19,7 +19,7 @@ const FALLBACK_TZ_NAME = 'Asia/Shanghai';
  * 且值已转义，名字里带 { 或 < 都不会出问题。
  */
 export const DEFAULT_NOTICE_TEMPLATE = `👤 <b>患者</b>: {user}(<code>{id}</code>)
-📋 <b>诊断</b>: 急性 <b>{reason}</b> 综合征
+📋 <b>确诊</b>: 急性 <b>{reason}</b> 综合征
 {punish}`;
 
 /** HTML 实体映射表。 */
