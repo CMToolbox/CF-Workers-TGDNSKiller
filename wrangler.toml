@@ -22,11 +22,12 @@ database_id = "63dc59c6-f4ca-47e6-ad68-7724b3aeda79"
 #   npx wrangler secret put ADMIN   # 兼作浏览器快捷注册路径 /<ADMIN>
 [vars]
 # 命中关键字正则（不含斜杠）；编译失败会自动降级为字面量包含匹配
-KEYWORD_PATTERN = "DNS泄露"
-# 仅接受 i/u/s；缺省 i 让 "dns泄露" 也能命中
+# 同时覆盖错别字：DNS泄露 / DNS泄漏
+KEYWORD_PATTERN = "DNS泄[露漏]"
+# 仅接受 i/u/s；缺省 i 让 "dns泄露" / "dns泄漏" 也能命中
 KEYWORD_FLAGS = "i"
-# 提醒文案里显示的“病因”，留空则用 KEYWORD_PATTERN 原文
-KEYWORD_LABEL = ""
+# 提醒文案里显示的“病因”，留空则用 KEYWORD_PATTERN 原文（默认正则过长，故显式写人类可读文案）
+KEYWORD_LABEL = "DNS泄露"
 # 每日计数分界时区
 TZ_NAME = "Asia/Shanghai"
 # 基础禁言分钟数：当天第 1 次违规的时长，之后每次翻倍（5/10/20/40/80…），不封顶

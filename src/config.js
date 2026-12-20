@@ -12,7 +12,9 @@ import { DEFAULT_NOTICE_TEMPLATE } from './format.js';
 /** 对外展示的版本号（状态页 / healthz 共用）。 */
 export const VERSION = '1.0.0';
 
-const DEFAULT_PATTERN = 'DNS泄露';
+const DEFAULT_PATTERN = 'DNS泄[露漏]';
+/** 默认 pattern 的「病因」显示文案：正则原文会给群里显示 `DNS泄[露漏]`，故单列人类可读值。 */
+const DEFAULT_LABEL = 'DNS泄露';
 const DEFAULT_FLAGS = 'i';
 const DEFAULT_TZ = 'Asia/Shanghai';
 const DEFAULT_LADDER_BASE = '5';
@@ -205,8 +207,10 @@ export function loadConfig(env) {
   const pattern = pick(env, 'KEYWORD_PATTERN', DEFAULT_PATTERN);
   const keyword = compileKeyword(pattern, pick(env, 'KEYWORD_FLAGS', DEFAULT_FLAGS));
   // KEYWORD_LABEL 为空是合法状态（含义：显示正则原文），因此不能用 pick 的 fallback 语义。
+  // 例外：pattern 仍是默认正则时，原文是 `DNS泄[露漏]` 不适合直接展示，改用默认 label。
   const labelOverride = pickRaw(env, 'KEYWORD_LABEL');
-  keyword.label = labelOverride === '' ? pattern : labelOverride;
+  const fallbackLabel = pattern === DEFAULT_PATTERN ? DEFAULT_LABEL : pattern;
+  keyword.label = labelOverride === '' ? fallbackLabel : labelOverride;
 
   const ttlSeconds = Number.parseInt(pick(env, 'PERM_CACHE_TTL', DEFAULT_PERM_TTL_SECONDS), 10);
   const ttlSafe = Number.isFinite(ttlSeconds) && ttlSeconds >= 0 ? ttlSeconds : Number(DEFAULT_PERM_TTL_SECONDS);

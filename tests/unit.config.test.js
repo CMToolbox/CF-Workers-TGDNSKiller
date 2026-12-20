@@ -36,12 +36,12 @@ function maxOf(cfg) {
 
 // ------------------------------------------------------------------ 默认值
 
-test('默认值：空 env 下关键字为 /DNS泄露/i 且未降级', () => {
+test('默认值：空 env 下关键字为 /DNS泄[露漏]/i 且未降级', () => {
   const cfg = loadConfig({});
-  assert.equal(cfg.keyword.source, 'DNS泄露');
+  assert.equal(cfg.keyword.source, 'DNS泄[露漏]');
   assert.equal(cfg.keyword.flags, 'i');
   assert.equal(cfg.keyword.degraded, false);
-  assert.equal(cfg.keyword.label, 'DNS泄露');
+  assert.equal(cfg.keyword.label, 'DNS泄露', '默认正则不得原样进文案，label 应是人类可读的「DNS泄露」');
 });
 
 test('默认值：时区 Asia/Shanghai，base=5 分钟，封顶=0（不封顶）', () => {
@@ -72,18 +72,25 @@ test('默认值：提醒文案模板含 患者/诊断 与 {punish} 派生块', (
 
 // ------------------------------------------------------------ 关键字匹配
 
-test('关键字：大小写不敏感，dns泄露 / DNS泄露 / Dns泄露 都命中', () => {
+test('关键字：默认配置同时命中「泄露」与错别字「泄漏」（含大小写与上下文）', () => {
   const cfg = loadConfig({});
+  // 原「泄露」写法仍命中
   assert.equal(cfg.keyword.test('dns泄露'), true);
   assert.equal(cfg.keyword.test('DNS泄露'), true);
   assert.equal(cfg.keyword.test('Dns泄露'), true);
   assert.equal(cfg.keyword.test('今天遇到 DNS泄露 了'), true);
+  // 回归：错别字「泄漏」写法必须命中
+  assert.equal(cfg.keyword.test('DNS泄漏'), true, '错别字「DNS泄漏」必须命中');
+  assert.equal(cfg.keyword.test('dns泄漏'), true);
+  assert.equal(cfg.keyword.test('Dns泄漏'), true);
+  assert.equal(cfg.keyword.test('今天遇到 DNS泄漏 了'), true);
 });
 
 test('关键字：不含关键字 / 中间带空格 不命中', () => {
   const cfg = loadConfig({});
   assert.equal(cfg.keyword.test('hello world'), false);
   assert.equal(cfg.keyword.test('DNS 泄露'), false, '默认正则不允许空格，不应命中');
+  assert.equal(cfg.keyword.test('DNS 泄漏'), false, '默认正则不允许空格，不应命中（含错别字）');
   assert.equal(cfg.keyword.test('dns'), false);
   assert.equal(cfg.keyword.test(''), false);
 });
@@ -98,7 +105,18 @@ test('关键字：flags 只给 u 时区分大小写', () => {
 test('关键字：KEYWORD_LABEL 覆盖提醒文案里的病因文字', () => {
   const cfg = loadConfig({ KEYWORD_LABEL: 'DNS泄漏' });
   assert.equal(cfg.keyword.label, 'DNS泄漏');
-  assert.equal(cfg.keyword.source, 'DNS泄露', 'label 覆盖不影响匹配用的源串');
+  assert.equal(cfg.keyword.source, 'DNS泄[露漏]', 'label 覆盖不影响匹配用的源串');
+});
+
+test('关键字：非默认 pattern 且 KEYWORD_LABEL 留空时，label 仍取 pattern 原文', () => {
+  const cfg = loadConfig({ KEYWORD_PATTERN: 'DNS泄露|dnsleak' });
+  assert.equal(cfg.keyword.source, 'DNS泄露|dnsleak');
+  assert.equal(cfg.keyword.label, 'DNS泄露|dnsleak', '只有默认正则才换成默认 label');
+});
+
+test('关键字：KEYWORD_LABEL 显式设为空串时默认正则仍显示「DNS泄露」', () => {
+  const cfg = loadConfig({ KEYWORD_LABEL: '   ' });
+  assert.equal(cfg.keyword.label, 'DNS泄露');
 });
 
 // -------------------------------------------------------- 正则降级（容错）

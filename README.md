@@ -21,7 +21,7 @@ Telegram 群组「DNS泄露」关键字拦截 Bot，纯 Cloudflare Workers + D1 
 |---|---|
 | 权限自检 | 先 `getChatMember` 检查自己是否管理员且具备 `can_delete_messages` + `can_restrict_members`，不满足则**静默退出**（不发消息、不报错） |
 | 管理员自测 | 管理员/群主自己发命中消息时：**照删消息、照计数、照发提醒，只是不会被禁言**（Telegram 不允许禁言管理员），方便群主自验 1/2/4 个疗程的文案 |
-| 关键字命中 | 正则匹配 `message.text`（媒体消息用 `message.caption`），默认 `/DNS泄露/i`；正则非法/超长自动降级为字面量包含匹配 |
+| 关键字命中 | 正则匹配 `message.text`（媒体消息用 `message.caption`），默认 `/DNS泄[露漏]/i`（「泄露」与错别字「泄漏」都命中）；正则非法/超长自动降级为字面量包含匹配 |
 | 翻倍禁言 | 当天第 1 次 5 分钟，之后每次翻倍：5 / 10 / 20 / 40 / 80 …（**不封顶**），上限是「本地当日 23:59:59」——禁言绝不跨日。计数维度 = 群 + 用户 + 本地日期，**次日自动归零**（D1 按天分行主键实现，无需定时任务） |
 | 提醒文案 | 显示名为可点链接（`tg://user?id=`），ID 用 `<code>` 包裹便于客户端点按复制；门诊病历口吻（患者/诊断/处方/疗程），**疗程数 = 禁言分钟 ÷ 基础分钟**（5/10/20 → 1/2/4） |
 | 幂等 | Telegram 重投同一 `update_id` 时通过 `handled_updates` 主键去重，避免禁言时长翻倍 |
@@ -155,9 +155,9 @@ curl "https://.../admin/del"  -H "X-Admin-Secret: $ADMIN"
 | 变量 | 必填 | 默认 | 说明 |
 |---|---|---|---|
 | `BOT_TOKEN` | 是 | — | Bot Token（用 secret 写入）。缺失时 webhook 返回 `500 {"ok":false,"error":"missing BOT_TOKEN"}`，不会崩溃 |
-| `KEYWORD_PATTERN` | 否 | `DNS泄露` | 正则源串（不含斜杠）。长度 > 256 或编译失败时降级为字面量包含匹配，并 `console.warn` |
-| `KEYWORD_FLAGS` | 否 | `i` | 只接受 `i`/`u`/`s`，非法字符被丢弃；缺省 `i`，所以 `dns泄露` 也命中 |
-| `KEYWORD_LABEL` | 否 | 空 | 提醒文案里显示的「病因」；留空则用 `KEYWORD_PATTERN` 原文 |
+| `KEYWORD_PATTERN` | 否 | `DNS泄[露漏]` | 正则源串（不含斜杠）。默认同时匹配「DNS泄露」与错别字「DNS泄漏」。长度 > 256 或编译失败时降级为字面量包含匹配，并 `console.warn` |
+| `KEYWORD_FLAGS` | 否 | `i` | 只接受 `i`/`u`/`s`，非法字符被丢弃；缺省 `i`，所以 `dns泄露` / `dns泄漏` 也命中 |
+| `KEYWORD_LABEL` | 否 | 空 | 提醒文案里显示的「病因」；留空则用 `KEYWORD_PATTERN` 原文，但 `KEYWORD_PATTERN` 仍是默认正则 `DNS泄[露漏]` 时显示为 `DNS泄露`（避免群里出现正则原文） |
 | `TZ_NAME` | 否 | `Asia/Shanghai` | 每日计数分界时区（IANA 名，非法自动回退默认值） |
 | `BASE_MUTE_MINUTES` | 否 | `5` | 第 1 次违规的禁言分钟数（正整数，非法回落 5）。之后每次翻倍 |
 | `MUTE_MAX_MINUTES` | 否 | `0` | 单次额外上限（分钟），`0` = 不限。实际上限仍受「本地当日 23:59:59」约束 |
@@ -181,7 +181,7 @@ curl "https://.../admin/del"  -H "X-Admin-Secret: $ADMIN"
 |---|---|---|
 | `{user}` | `<a href="tg://user?id=...">显示名</a>` | 已含链接，模板里不要二次包裹 |
 | `{id}` | 纯数字用户 ID | 默认模板自己套了 `<code>`，客户端点按可复制 |
-| `{reason}` | 病因文案（`KEYWORD_LABEL`，缺省用 `KEYWORD_PATTERN` 原文） | 替换前做 HTML 转义 |
+| `{reason}` | 病因文案（`KEYWORD_LABEL`；缺省用 `KEYWORD_PATTERN` 原文，默认正则时为 `DNS泄露`） | 替换前做 HTML 转义 |
 | `{courses}` | 疗程数 = **理论分钟 ÷ `BASE_MUTE_MINUTES`**（5/10/20/40 → 1/2/4/8） | 与当日第几次无关，只跟时长走 |
 | `{minutes}` | **理论**禁言分钟数（本档应禁多久，5/10/20/40…） | 不被日界截断影响 |
 | `{actual_minutes}` | 被本地日界截断后**实际**生效的分钟数 | 只在 23:59:59 截断时才与 `{minutes}` 不同 |
@@ -322,7 +322,7 @@ npm run dry-run                      # wrangler deploy --dry-run 打包校验（
 检查群默认权限与 Bot 自身权限；代码已固定使用「独立权限」模式（`use_independent_chat_permissions: true` + 14 项权限全 `false`）。
 
 **想放宽/收紧判定？**
-`KEYWORD_PATTERN` 支持任意正则，例如 `(^|\\s)DNS\\s*泄露|dnsleak`；改动后 `npx wrangler deploy` 即生效。正则写错 Bot 也不会挂：会自动降级为字面量匹配，并在状态页标注「已降级」。
+`KEYWORD_PATTERN` 支持任意正则，例如 `(^|\\s)DNS\\s*泄[露漏]|dnsleak`（默认值 `DNS泄[露漏]` 已覆盖「泄露」与错别字「泄漏」）；改动后 `npx wrangler deploy` 即生效。正则写错 Bot 也不会挂：会自动降级为字面量匹配，并在状态页标注「已降级」。
 
 **计数为什么不是按 UTC 归零？**
 `day` 用 `TZ_NAME`（默认 `Asia/Shanghai`）的本地日期，用 `Intl.formatToParts` 计算，不依赖 Worker 机器的时区。
