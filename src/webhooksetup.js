@@ -10,7 +10,7 @@ import { escapeHtml } from './format.js';
 import { call } from './telegram.js';
 
 /** 显式声明要接收的 update 类型，避免被塞一堆无关回调。 */
-export const ALLOWED_UPDATES = ['message', 'edited_message', 'my_chat_member'];
+export const ALLOWED_UPDATES = ['message', 'edited_message', 'my_chat_member', 'callback_query'];
 
 /**
  * 已被 Worker 自身占用的单段路径。

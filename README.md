@@ -40,13 +40,15 @@ Telegram 群组「DNS泄露」关键字拦截 Bot，纯 Cloudflare Workers + D1 
 │  ├─ config.js       环境变量归一化：默认值、类型转换、正则预编译与失败降级
 │  ├─ telegram.js     Bot API 封装：call()、getMe 缓存、429 retry_after 重试一次
 │  ├─ moderation.js   核心编排：权限校验 → 匹配 → 去重 → 计数 → 删消息 → 禁言 → 提醒
+│  ├─ interaction.js  互动病历：病历按钮（加大药量 / 申请出院）、名单渲染、旧病历关闭、回调处理
 │  ├─ db.js           D1 访问：原子计数 upsert + RETURNING、update 去重、统计查询
 │  ├─ format.js       escapeHtml、显示名推导、患者提醒渲染、时长规则文案
 │  ├─ time.js         时区分日、当日截止时刻、翻倍时长、疗程换算（纯函数，便于单测）
 │  ├─ webhooksetup.js 快捷注册：路径口令判定、setWebhook 载荷、HTML 结果页渲染
 │  └─ statuspage.js   GET / 状态页渲染（不泄漏 BOT_TOKEN / ADMIN 值）
 ├─ migrations/
-│  └─ 0001_init.sql   violations / handled_updates 建表
+│  ├─ 0001_init.sql   violations / handled_updates 建表
+│  └─ 0002_mute_interaction.sql  互动病历：mute_sessions / mute_actions 建表
 ├─ tests/             node:test 用例（QA 主套 + engineer/ 下的引擎层用例）
 ├─ wrangler.toml      Worker 配置与 [vars]
 ├─ package.json
@@ -85,8 +87,10 @@ npx wrangler d1 create dns_killer
 ```bash
 # 线上库
 npx wrangler d1 execute dns_killer --remote --file=./migrations/0001_init.sql
+npx wrangler d1 execute dns_killer --remote --file=./migrations/0002_mute_interaction.sql
 # 本地调试库
 npx wrangler d1 execute dns_killer --local --file=./migrations/0001_init.sql
+npx wrangler d1 execute dns_killer --local --file=./migrations/0002_mute_interaction.sql
 ```
 
 ### 4. 写入密钥
@@ -135,7 +139,7 @@ curl -X POST "https://cf-workers-tgdnskiller.<子域>.workers.dev/admin/set?url=
 ```
 
 `setWebhook` 会自动带上 `secret_token`（若配置了 `WEBHOOK_SECRET`）与
-`allowed_updates: ["message","edited_message","my_chat_member"]`。
+`allowed_updates: ["message","edited_message","my_chat_member","callback_query"]`。
 
 核对 / 撤销：
 
@@ -293,6 +297,7 @@ RETURNING count;
 ```bash
 cp .dev.vars.example .dev.vars       # 填入真实 BOT_TOKEN
 npx wrangler d1 execute dns_killer --local --file=./migrations/0001_init.sql
+npx wrangler d1 execute dns_killer --local --file=./migrations/0002_mute_interaction.sql
 npx wrangler dev                     # 本地起服务，配合 ngrok/cloudflared 对外暴露
 
 npm run check                        # 所有 src 文件 node --check 语法校验

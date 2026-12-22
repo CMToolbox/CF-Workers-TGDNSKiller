@@ -1,0 +1,714 @@
+/**
+ * @file 互动病历：病历通知的按钮（加大药量 / 申请出院）、名单渲染、旧病历关闭、按钮回调处理。
+ *
+ * 三条硬约束（任何分支都不能破）：
+ * 1) **每人每张病历只能参与一次** —— 交给 `mute_actions` 的主键 (session_id, user_id)，
+ *    `INSERT OR IGNORE` 的 changes 直接判定输赢，应用层不加锁；
+ * 2) **没有生效就不记账** —— Telegram restrict 失败时把刚插入的参与记录删掉并给错误 toast；
+ * 3) **回调处理绝不向上抛** —— webhook 必须恒 200（与 moderation.handleUpdate 的约定一致）。
+ *
+ * 时长口径：加大药量 = `min(旧 until + 60, 本地当日 23:59:59)`，且任何下发出去的
+ * until_date 都必须距当前 >= 30 秒（Telegram 把 <30 秒的当成**永久禁言**，见 nextDoseUntil）；
+ * 申请出院 = `旧 until - 60`，减到不足以安全设置（<= now+30s）就立即解禁。
+ * 注意解禁路径**不能**套用 resolveUntilTs 的 now+60 抬升逻辑，否则点“申请出院”反而延长时间。
+ *
+ * ── 并发不变量（DB 是唯一事实源）──────────────────────────────────────────────
+ * `mute_sessions.until_ts / status` 的唯一写入口是 CAS（`WHERE status='active' AND until_ts=?`
+ * 或 `WHERE status='active'`）。顺序是「先读 → 算目标 → 调 Telegram → CAS 抢占」，因此一旦
+ * CAS 落空，本请求对 Telegram 的那次写入就是**没有落地**的脏写，必须在同一请求内对齐回
+ * DB 的真实状态，绝不允许出现“DB 说已出院/已结束 + 卡片已撤按钮，Telegram 侧却仍禁言着”
+ * 这种线上无法自愈的终态。CAS 落空后的处理是统一的“先对齐、再决定”：
+ *   - 重读 fresh 仍 active → 先 `syncTelegramToUntil` 把 Telegram 拉回 fresh.until_ts（清脏写），
+ *     再用 fresh 重算目标重试一次（dose 重算 +60，discharge 重算 -60，都带 30 秒安全守卫）；
+ *   - fresh 已 discharged → 对方已经把患者放出来了，本次禁言是多余的 → 解禁（幂等）补偿；
+ *   - fresh 已 closed（被新病历顶掉）→ 以新 active 会话的 until_ts 为准重下一次，避免把
+ *     新病历更长的禁言改短；
+ *   - 重试也没落地（Telegram 失败 / 第二次 CAS 仍落空）→ CAS 回滚到点击前的 until_ts，
+ *     删掉参与记录并回错误 toast，**绝不谎报成功**；
+ *   - 立即解禁路径同理：只有 `markSessionDischarged`（CAS active→discharged）拿到行才算成功，
+ *     没拿到说明别人已经处理过，本次解禁是幂等的、无需补偿。
+ *
+ * 并发交错下的终态（两人同时点同一张病历）：
+ *   dose + dose     → 赢家写 T+60，输家 CAS 落空后对齐并重试 → T+120，两边都记名单；
+ *   discharge + -60 → 赢家写 T-60，输家重试 → T-120（仍 > now+30 就继续禁言，否则解禁）；
+ *   dose + 出院解禁 → 赢家解禁（status=discharged），输家 CAS 落空 → 补偿解禁，卡片只留“已出院”。
+ */
+
+import {
+  addSessionAction,
+  claimUpdate,
+  closeMuteSession,
+  compareAndSetSessionUntil,
+  getMuteSession,
+  listActiveMuteSessions,
+  listSessionActions,
+  markSessionDischarged,
+  removeSessionAction,
+} from './db.js';
+import { displayName, userMention } from './format.js';
+import { call, tryAnswerCallbackQuery, tryEditMessage, tryRestrictMember, tryUnmuteMember } from './telegram.js';
+import { dayEndSeconds, unixSeconds } from './time.js';
+
+/** 参与动作：加大药量（+1 分钟）。 */
+export const ACTION_DOSE = 'dose';
+/** 参与动作：申请出院（-1 分钟）。 */
+export const ACTION_DISCHARGE = 'discharge';
+
+/** callback_data 前缀（mz = 门诊，避免与未来其它按钮冲突）。 */
+const CALLBACK_PREFIX = 'mz:';
+/** 加大药量步长（秒）。 */
+const DOSE_STEP_SECONDS = 60;
+/** 申请出院步长（秒）。 */
+const DISCHARGE_STEP_SECONDS = 60;
+/** 安全阈值：Telegram 把距当前 <30 秒的 until_date 当永久禁言，所以 <= now+30s 一律改为立即解禁。 */
+const MIN_SAFE_SECONDS = 30;
+
+/** 按钮文案。 */
+const DOSE_BUTTON_TEXT = '💉 加大药量';
+const DISCHARGE_BUTTON_TEXT = '🏠 申请出院';
+
+/** 撤按钮用：机器人 API 里 `{inline_keyboard: []}` 表示清空 inline keyboard。 */
+const EMPTY_KEYBOARD = { inline_keyboard: [] };
+
+/** 出院提示后缀（与名单行之间留一个空行）。 */
+const DISCHARGED_SUFFIX = '\n\n🏥 <b>患者已出院</b>';
+
+/** 名单为空时的兜底显示名（与 format.displayName 同口径）。 */
+const FALLBACK_NAME = '无名氏';
+
+/**
+ * 把异常压成一行可读文本。
+ * @param {unknown} err 捕获到的异常。
+ * @returns {string} 可读文本。
+ */
+function describeError(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * 构造病历通知的 inline keyboard（两个按钮）。
+ * @param {number} sessionId 病历会话 id。
+ * @returns {{inline_keyboard: Array<Array<Record<string, string>>>}} reply_markup。
+ */
+export function buildNoticeKeyboard(sessionId) {
+  const id = Number(sessionId);
+  const safeId = Number.isFinite(id) && id > 0 ? Math.trunc(id) : 0;
+  return {
+    inline_keyboard: [
+      [
+        { text: DOSE_BUTTON_TEXT, callback_data: `${CALLBACK_PREFIX}d:${safeId}` },
+        { text: DISCHARGE_BUTTON_TEXT, callback_data: `${CALLBACK_PREFIX}r:${safeId}` },
+      ],
+    ],
+  };
+}
+
+/**
+ * 解析 callback_data（形如 `mz:d:12` / `mz:r:12`）。
+ * 非法数据返回 null —— 回调永远不回抛异常，调用方按“无效操作”回应。
+ * @param {unknown} data callback_query.data。
+ * @returns {{action: string, sessionId: number} | null} 解析结果。
+ */
+export function parseCallbackData(data) {
+  if (typeof data !== 'string' || !data.startsWith(CALLBACK_PREFIX)) return null;
+  const parts = data.split(':');
+  if (parts.length !== 3) return null;
+
+  let action = '';
+  if (parts[1] === 'd') action = ACTION_DOSE;
+  else if (parts[1] === 'r') action = ACTION_DISCHARGE;
+  else return null;
+
+  const sessionId = Number(parts[2]);
+  if (!Number.isFinite(sessionId) || sessionId <= 0) return null;
+  return { action, sessionId: Math.trunc(sessionId) };
+}
+
+/**
+ * 参与者显示名：姓名优先，其次 @username，最后“无名氏”。
+ * @param {{user_name?: string, username?: string}} action 参与记录。
+ * @returns {string} 未转义的显示名。
+ */
+function participantName(action) {
+  const name = action.user_name === null || action.user_name === undefined ? '' : String(action.user_name).trim();
+  if (name !== '') return name;
+  const username = action.username === null || action.username === undefined ? '' : String(action.username).trim();
+  return username === '' ? FALLBACK_NAME : username;
+}
+
+/**
+ * 点击者显示名。
+ *
+ * 匿名管理员 / 以频道身份发言时 Telegram 给的 `from` 是 GroupAnonymousBot（`is_bot: true`），
+ * 直接 displayName 会变成「GroupAnonymousBot」很难看，因此这种情况下回退到
+ * `message.sender_chat.title`；拿不到 title 再退回 displayName。
+ * @param {{first_name?: string, last_name?: string, username?: string, is_bot?: boolean} | null} from 点击者。
+ * @param {{sender_chat?: {title?: string}} | null} message 病历消息。
+ * @returns {string} 未转义的显示名。
+ */
+function clickerName(from, message) {
+  const anonymous = from !== null && from !== undefined && from.is_bot === true;
+  const senderChat = message !== null && message !== undefined && message.sender_chat !== undefined ? message.sender_chat : null;
+  const title = senderChat !== null && senderChat !== undefined && typeof senderChat.title === 'string' ? senderChat.title.trim() : '';
+  if (anonymous && title !== '') return title;
+  return displayName(from);
+}
+
+/**
+ * 渲染病历正文：原始病历 + 名单行（+ 出院提示）。
+ *
+ * 名单行按点击时间顺序累积；两种名单互不排斥（不同用户可以分别点两种），
+ * 但同一个用户只会出现在其中一行（由 `mute_actions` 主键保证）。
+ * 没有任何点击时不追加空行。
+ * @param {Object} params 参数。
+ * @param {string} params.baseText 病历原始 HTML 文本。
+ * @param {Array<any>} params.actions 参与记录（按点击时间升序）。
+ * @param {boolean} [params.discharged] 是否追加“患者已出院”。
+ * @returns {string} 可直接以 parse_mode=HTML 编辑的文本。
+ */
+export function renderSessionText({ baseText, actions, discharged = false }) {
+  const list = Array.isArray(actions) ? actions : [];
+  const doseMentions = [];
+  const dischargeMentions = [];
+  for (const item of list) {
+    if (item === null || item === undefined) continue;
+    const mention = userMention(item.user_id, participantName(item));
+    if (item.action === ACTION_DOSE) doseMentions.push(mention);
+    else if (item.action === ACTION_DISCHARGE) dischargeMentions.push(mention);
+  }
+
+  let text = baseText === null || baseText === undefined ? '' : String(baseText);
+  if (doseMentions.length > 0) text += `\n🩺 <b>专家会诊</b>: ${doseMentions.join('、')}`;
+  if (dischargeMentions.length > 0) text += `\n🏠 <b>患者家属</b>: ${dischargeMentions.join('、')}`;
+  if (discharged) text += DISCHARGED_SUFFIX;
+  return text;
+}
+
+/**
+ * 重复 / 互斥点击的拒绝文案。
+ * @param {string} existingAction 该用户已记录的动作（空串表示查不到，按“已参与”处理）。
+ * @param {string} wantedAction 本次点击想做的动作。
+ * @returns {string} toast 文案。
+ */
+export function rejectToast(existingAction, wantedAction) {
+  if (existingAction === ACTION_DOSE && wantedAction === ACTION_DISCHARGE) return '您已加大药量，不能再申请出院';
+  if (existingAction === ACTION_DISCHARGE && wantedAction === ACTION_DOSE) return '您已申请出院，不能再加大药量';
+  return '您已参与过本次会诊';
+}
+
+/**
+ * 刷新病历消息：重渲染正文 + 按需保留/清空键盘。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {string} params.token Bot Token。
+ * @param {any} params.session 会话对象。
+ * @param {boolean} params.discharged 是否按“已出院”渲染（清空键盘 + 追加提示）。
+ * @returns {Promise<boolean>} true 表示消息已是目标状态（含“内容未变化”）。
+ */
+async function refreshNotice({ db, token, session, discharged }) {
+  if (session.notice_message_id <= 0) return false;
+  try {
+    const actions = await listSessionActions(db, session.session_id);
+    const text = renderSessionText({ baseText: session.base_text, actions, discharged });
+    const markup = discharged ? EMPTY_KEYBOARD : buildNoticeKeyboard(session.session_id);
+    const chatId = session.notice_chat_id > 0 ? session.notice_chat_id : session.chat_id;
+    return await tryEditMessage(token, chatId, session.notice_message_id, text, markup);
+  } catch (err) {
+    console.warn(`[interaction] refreshNotice failed (session=${session.session_id}): ${describeError(err)}`);
+    return false;
+  }
+}
+
+/**
+ * 按“已出院/已结束”收尾渲染：撤按钮 + 追加提示（幂等，失败只记日志）。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {string} params.token Bot Token。
+ * @param {any} params.session 会话对象。
+ * @returns {Promise<boolean>} true 表示编辑成功（或无需编辑）。
+ */
+async function refreshDischargedNotice({ db, token, session }) {
+  return refreshNotice({ db, token, session, discharged: true });
+}
+
+/**
+ * 回滚一条参与记录（Telegram 侧动作失败时调用）。
+ * @param {any} db D1 绑定。
+ * @param {Object} params 参数。
+ * @param {number} params.sessionId 会话 id。
+ * @param {number} params.userId 参与人 id。
+ * @param {string} params.action 动作。
+ * @returns {Promise<void>} 无返回值。
+ */
+async function dropAction(db, { sessionId, userId, action }) {
+  try {
+    await removeSessionAction(db, { sessionId, userId, action });
+  } catch (err) {
+    console.error(`[interaction] removeSessionAction failed (session=${sessionId}, user=${userId}): ${describeError(err)}`);
+  }
+}
+
+/**
+ * 算“加大药量”后的 until，并守住 Telegram 的 30 秒红线。
+ *
+ * 两步：先按“旧值 + 60 并截到本地当日 23:59:59”算上限后的值；再做安全下限 ——
+ * Telegram 把距当前 <30 秒的 until_date 当**永久禁言**，所以一旦目标距 now 不足 30 秒，
+ * 就抬到 now+60（与 moderation.resolveUntilTs 同口径：宁可略微越过午夜，也不能把用户永久封掉）。
+ * 最后与旧值取大：抬升/截断后若并不比原值更晚，就没有“加时”可言，调用方按“已到上限”处理。
+ * @param {number} oldUntil 旧解禁时刻（unix 秒）。
+ * @param {number} now 当前 unix 秒。
+ * @param {number} dayEndTs 本地当日 23:59:59 的 unix 秒。
+ * @returns {number} 目标解禁时刻（<= oldUntil 表示“已到上限，别动时长”）。
+ */
+function nextDoseUntil(oldUntil, now, dayEndTs) {
+  const capped = Math.min(oldUntil + DOSE_STEP_SECONDS, dayEndTs);
+  const safe = capped - now < MIN_SAFE_SECONDS ? now + DOSE_STEP_SECONDS : capped;
+  return Math.max(safe, oldUntil);
+}
+
+/**
+ * 把 until_ts 从 fromUntil CAS 回 toUntil（回滚本次点击对库的影响）。
+ * @param {any} db D1 绑定。
+ * @param {Object} params 参数。
+ * @param {number} params.sessionId 会话 id。
+ * @param {number} params.fromUntil 当前库里的值（CAS 期望值）。
+ * @param {number} params.toUntil 要恢复成的值（点击前的旧值）。
+ * @returns {Promise<boolean>} true 表示已回滚。
+ */
+async function rollbackUntil(db, { sessionId, fromUntil, toUntil }) {
+  try {
+    const restored = await compareAndSetSessionUntil(db, { sessionId, expectedUntilTs: fromUntil, newUntilTs: toUntil });
+    if (!restored) console.warn(`[interaction] rollback until missed (session=${sessionId}, ${fromUntil}->${toUntil})`);
+    return restored;
+  } catch (err) {
+    console.warn(`[interaction] rollback until failed (session=${sessionId}): ${describeError(err)}`);
+    return false;
+  }
+}
+
+/**
+ * 把 Telegram 侧的禁言时刻拉回 DB 的 until（清掉本次请求留下的脏写）。
+ *
+ * 任何一次 CAS 落空都意味着“刚才那次 restrict 没有赢得 CAS”，DB 是唯一事实源，
+ * 所以重试/收尾之前必须先把 Telegram 侧对齐到 DB 的当前值。
+ * 距 now 不足 30 秒的值不能下发（会被 Telegram 当永久禁言），这种情况直接解禁。
+ * @param {Object} params 参数。
+ * @param {string} params.token Bot Token。
+ * @param {any} params.session 会话对象。
+ * @param {number} params.untilTs DB 的当前 until_ts。
+ * @param {number} params.now 当前 unix 秒。
+ * @returns {Promise<boolean>} true 表示已对齐。
+ */
+async function syncTelegramToUntil({ token, session, untilTs, now }) {
+  if (untilTs - now < MIN_SAFE_SECONDS) {
+    return tryUnmuteMember(token, session.chat_id, session.user_id);
+  }
+  return tryRestrictMember(token, session.chat_id, session.user_id, untilTs);
+}
+
+/**
+ * 并发补偿：CAS 落空后发现会话已被别人结束（discharged / closed）——我们刚下发过的那次
+ * restrictChatMember 就成了脏写，必须把 Telegram 侧修正回 DB 的真实状态。
+ *
+ * - discharged：对方已经把患者放出来了 → 本次禁言是多余的 → 再发一次解禁（幂等）；
+ * - closed：旧病历被新病历顶掉，新病历有自己的 until_ts → 以新 active 会话的值为准重下一次，
+ *   否则“旧 until + 60”可能把新病历更长的禁言改短；
+ * - 查不到会话 / 没有后继 active 会话：只记日志，不敢乱动 Telegram 侧。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {string} params.token Bot Token。
+ * @param {any} params.session 本请求读到的会话对象。
+ * @param {any | null} params.fresh CAS 落空后重读到的会话对象。
+ * @returns {Promise<void>} 无返回值。
+ */
+async function compensateEndedSession({ db, token, session, fresh }) {
+  try {
+    if (fresh !== null && fresh.status === 'discharged') {
+      const muted = await tryUnmuteMember(token, session.chat_id, session.user_id);
+      console.log(`[interaction] compensate discharged session=${session.session_id} unmute=${muted}`);
+      return;
+    }
+    if (fresh !== null && fresh.status === 'closed') {
+      const active = await listActiveMuteSessions(db, session.chat_id, session.user_id);
+      const successor = active.length > 0 ? active[active.length - 1] : null;
+      if (successor === null) {
+        console.warn(`[interaction] compensate closed session=${session.session_id}: no active successor, keep Telegram as is`);
+        return;
+      }
+      const now = unixSeconds();
+      // 后继病历也快到期了（<30 秒）：不能再下发那个 until_date（会被当永久禁言），直接解禁。
+      const restored =
+        successor.until_ts - now >= MIN_SAFE_SECONDS
+          ? await tryRestrictMember(token, session.chat_id, session.user_id, successor.until_ts)
+          : await tryUnmuteMember(token, session.chat_id, session.user_id);
+      console.log(`[interaction] compensate closed session=${session.session_id} -> session=${successor.session_id} ok=${restored}`);
+      return;
+    }
+    console.warn(`[interaction] compensate skipped: session=${session.session_id} has unknown state`);
+  } catch (err) {
+    console.warn(`[interaction] compensate ended session failed (session=${session.session_id}): ${describeError(err)}`);
+  }
+}
+
+/**
+ * 执行“加大药量”：旧 until + 60，截到本地当日 23:59:59，并守住 30 秒安全下限。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {string} params.token Bot Token。
+ * @param {any} params.session 会话对象（status 必为 active，且 now < until_ts）。
+ * @param {number} params.now 当前 unix 秒。
+ * @param {number} params.dayEndTs 本地当日 23:59:59 的 unix 秒。
+ * @returns {Promise<{status: string, toast: string}>} status: extended | capped | ended | failed。
+ */
+async function applyDose({ db, token, session, now, dayEndTs }) {
+  const oldUntil = session.until_ts;
+  const target = nextDoseUntil(oldUntil, now, dayEndTs);
+
+  // 已顶到当日上限（或被截/抬升后不再更晚）：名单照记（用户确实参加了会诊），
+  // 但时长不变、不发多余的 API 调用。
+  if (target <= oldUntil) {
+    return { status: 'capped', toast: '已达当日上限，时长不变' };
+  }
+
+  if (!(await tryRestrictMember(token, session.chat_id, session.user_id, target))) {
+    return { status: 'failed', toast: '加大药量失败，请稍后再试' };
+  }
+
+  let applied = await compareAndSetSessionUntil(db, {
+    sessionId: session.session_id,
+    expectedUntilTs: oldUntil,
+    newUntilTs: target,
+  });
+
+  if (!applied) {
+    // CAS 落空 = 并发玩家抢先改了 until_ts / 结束了会话：重读后再决定重试还是补偿。
+    const fresh = await getMuteSession(db, session.session_id);
+    if (fresh === null || fresh.status !== 'active') {
+      await compensateEndedSession({ db, token, session, fresh });
+      const endedToast = fresh !== null && fresh.status === 'discharged' ? '患者已出院' : '本次会诊已结束';
+      return { status: 'ended', toast: endedToast };
+    }
+
+    // 先把 Telegram 侧拉回 DB 的 fresh 值（清掉本次“没赢得 CAS”的脏写），再基于 fresh 重试。
+    const synced = await syncTelegramToUntil({ token, session, untilTs: fresh.until_ts, now });
+    if (!synced) console.warn(`[interaction] dose re-sync failed (session=${session.session_id})`);
+
+    const retryTarget = nextDoseUntil(fresh.until_ts, now, dayEndTs);
+    if (retryTarget > fresh.until_ts) {
+      if (await tryRestrictMember(token, session.chat_id, session.user_id, retryTarget)) {
+        applied = await compareAndSetSessionUntil(db, {
+          sessionId: session.session_id,
+          expectedUntilTs: fresh.until_ts,
+          newUntilTs: retryTarget,
+        });
+      }
+    } else {
+      // 重读后发现已经到当日上限：本次点击不再加时（名单照记）。
+      return { status: 'capped', toast: '已达当日上限，时长不变' };
+    }
+
+    if (!applied) {
+      // 重试也没落地（Telegram 失败 / 第二次 CAS 仍落空）：绝不谎报成功 ——
+      // 把 until_ts 回滚到点击前的值（调用方还会删掉参与记录并回错误 toast）。
+      // 终态说明：Telegram 侧停在刚才 re-sync 过的 fresh.until_ts（> 回滚后的旧值），
+      // 即最坏情况下患者比 DB 多禁言一个步长；这是“宁可多留几分钟也不谎报成功”的取舍，
+      // 且下一次点击会走 `now >= until_ts` / getChatMember 检查自动解禁自愈。
+      console.warn(`[interaction] dose retry missed (session=${session.session_id})`);
+      await rollbackUntil(db, {
+        sessionId: session.session_id,
+        fromUntil: fresh.until_ts,
+        toUntil: oldUntil,
+      });
+      return { status: 'failed', toast: '加大药量失败，请稍后再试' };
+    }
+  }
+
+  console.log(`[interaction] dose session=${session.session_id} until=${oldUntil}->${target} left=${target - now}s`);
+  return { status: 'extended', toast: '已加大药量 1 分钟' };
+}
+
+/**
+ * 患者此刻是否仍处于禁言状态。
+ *
+ * 光看库里的 until_ts 不够：管理员可能提前手工解禁、Telegram 侧也可能已到期，
+ * 这时再加减时间就是错的（“申请出院”反而会把人重新禁言）。所以点按钮时再问一次
+ * getChatMember：status=restricted 才算还在住院。查不到（网络/权限问题）按“仍在禁言”
+ * 处理，保持与旧逻辑一致的保守行为。
+ * @param {string} token Bot Token。
+ * @param {number} chatId 群 ID。
+ * @param {number} userId 患者 id。
+ * @returns {Promise<boolean>} true 表示仍在禁言（或无法判断）。
+ */
+async function isPatientStillRestricted(token, chatId, userId) {
+  try {
+    const member = await call(token, 'getChatMember', { chat_id: chatId, user_id: userId });
+    if (member === null || member === undefined) return true;
+    return member.status === 'restricted';
+  } catch (err) {
+    console.warn(`[interaction] getChatMember(patient) failed: ${describeError(err)}`);
+    return true;
+  }
+}
+
+/**
+ * 执行“申请出院”：旧 until - 60；减到不足以安全设置就立即解禁。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {string} params.token Bot Token。
+ * @param {any} params.session 会话对象（status 必为 active，且 now < until_ts）。
+ * @param {number} params.now 当前 unix 秒。
+ * @returns {Promise<{status: string, toast: string}>} status: lifted | reduced | failed。
+ */
+async function applyDischarge({ db, token, session, now }) {
+  const oldUntil = session.until_ts;
+  const reduced = oldUntil - DISCHARGE_STEP_SECONDS;
+
+  // 减到安全阈值以内（<= now+30s）：立即解禁。
+  // 严禁套用 now+60 抬升逻辑，否则“申请出院”会变成“延长住院”。
+  if (reduced <= now + MIN_SAFE_SECONDS) {
+    if (!(await tryUnmuteMember(token, session.chat_id, session.user_id))) {
+      return { status: 'failed', toast: '申请出院失败，请稍后再试' };
+    }
+    // 解禁是幂等的：CAS（active->discharged）没拿到行说明别人已经先出院了，无需补偿。
+    const applied = await markSessionDischarged(db, { sessionId: session.session_id, untilTs: now, now });
+    if (!applied) console.warn(`[interaction] discharge transition missed (session=${session.session_id})`);
+    console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${now} lifted=true`);
+    return { status: 'lifted', toast: '患者已出院，恢复发言' };
+  }
+
+  if (!(await tryRestrictMember(token, session.chat_id, session.user_id, reduced))) {
+    return { status: 'failed', toast: '申请出院失败，请稍后再试' };
+  }
+
+  let applied = await compareAndSetSessionUntil(db, {
+    sessionId: session.session_id,
+    expectedUntilTs: oldUntil,
+    newUntilTs: reduced,
+  });
+  if (!applied) {
+    // CAS 落空 = 并发玩家抢先改了 until_ts / 结束了会话。
+    const fresh = await getMuteSession(db, session.session_id);
+    if (fresh === null || fresh.status !== 'active') {
+      await compensateEndedSession({ db, token, session, fresh });
+      const endedToast = fresh !== null && fresh.status === 'discharged' ? '患者已出院' : '本次会诊已结束';
+      return { status: 'lifted', toast: endedToast };
+    }
+
+    // 先把 Telegram 侧拉回 DB 的 fresh 值（清掉本次“没赢得 CAS”的脏写），再基于 fresh 重试。
+    const synced = await syncTelegramToUntil({ token, session, untilTs: fresh.until_ts, now });
+    if (!synced) console.warn(`[interaction] discharge re-sync failed (session=${session.session_id})`);
+
+    const retryReduced = fresh.until_ts - DISCHARGE_STEP_SECONDS;
+    if (retryReduced > now + MIN_SAFE_SECONDS) {
+      if (await tryRestrictMember(token, session.chat_id, session.user_id, retryReduced)) {
+        applied = await compareAndSetSessionUntil(db, {
+          sessionId: session.session_id,
+          expectedUntilTs: fresh.until_ts,
+          newUntilTs: retryReduced,
+        });
+      }
+    } else if (await tryUnmuteMember(token, session.chat_id, session.user_id)) {
+      await markSessionDischarged(db, { sessionId: session.session_id, untilTs: now, now });
+      return { status: 'lifted', toast: '患者已出院，恢复发言' };
+    }
+
+    if (!applied) {
+      // 重试也没落地：回滚到点击前的 until_ts，并让调用方删参与记录 + 回错误 toast。
+      // 与 dose 同一取舍：Telegram 侧停在 re-sync 过的 fresh.until_ts，宁可多禁几分钟也不谎报。
+      console.warn(`[interaction] discharge retry missed (session=${session.session_id})`);
+      await rollbackUntil(db, {
+        sessionId: session.session_id,
+        fromUntil: fresh.until_ts,
+        toUntil: oldUntil,
+      });
+      return { status: 'failed', toast: '申请出院失败，请稍后再试' };
+    }
+  }
+
+  console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${reduced} lifted=false`);
+  return { status: 'reduced', toast: '已减少 1 分钟住院时间' };
+}
+
+/**
+ * 关闭某患者在某群的全部旧病历（同一天再次违规生成新病历时调用）。
+ *
+ * 每条旧病历消息：撤按钮 + 追加“患者已出院”，会话状态置为 closed。
+ * 编辑失败（消息太旧 / 已被删 / 无权）只记日志，绝不阻断新病历流程。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {string} params.token Bot Token。
+ * @param {number} params.chatId 群 ID。
+ * @param {number} params.userId 患者 id。
+ * @param {number} params.now 当前 unix 秒。
+ * @returns {Promise<number>} 实际关闭的会话条数。
+ */
+export async function closeStaleSessions({ db, token, chatId, userId, now }) {
+  let sessions = [];
+  try {
+    sessions = await listActiveMuteSessions(db, chatId, userId);
+  } catch (err) {
+    console.warn(`[interaction] listActiveMuteSessions failed (chat=${chatId}, user=${userId}): ${describeError(err)}`);
+    return 0;
+  }
+
+  let closed = 0;
+  for (const session of sessions) {
+    try {
+      // 先落状态再编辑：编辑失败也不能让旧病历永远 active（否则每次违规都要重试一遍）。
+      await closeMuteSession(db, { sessionId: session.session_id, status: 'closed', now });
+      await refreshDischargedNotice({ db, token, session });
+      closed += 1;
+    } catch (err) {
+      console.warn(`[interaction] close stale session failed (session=${session.session_id}): ${describeError(err)}`);
+    }
+  }
+  if (closed > 0) console.log(`[interaction] closed ${closed} stale session(s) (chat=${chatId}, user=${userId})`);
+  return closed;
+}
+
+/**
+ * 处理按钮回调（callback_query）。
+ *
+ * 所有分支都会调用一次 answerCallbackQuery（否则客户端一直转圈）；
+ * 内部吞掉全部异常，保证 webhook 恒 200。
+ * @param {Record<string, any>} update Telegram update（含 callback_query）。
+ * @param {{DB?: D1Database}} env Worker 环境。
+ * @param {import('./config.js').BotConfig} cfg 归一化配置。
+ * @returns {Promise<void>} 无返回值。
+ */
+export async function handleCallbackQuery(update, env, cfg) {
+  const query =
+    update !== null && typeof update === 'object' && update.callback_query !== null && update.callback_query !== undefined
+      ? update.callback_query
+      : null;
+  if (query === null || typeof query !== 'object') return;
+
+  const rawQueryId = query.id === null || query.id === undefined ? '' : String(query.id);
+  const queryId = rawQueryId === '' ? `cbq-${String(update.update_id ?? 0)}` : rawQueryId;
+
+  // answerCallbackQuery 只发一次：重复回应会被 Telegram 400（query is too old）。
+  let answered = false;
+  const answer = async (text) => {
+    if (answered) return;
+    answered = true;
+    await tryAnswerCallbackQuery(cfg.botToken, queryId, text);
+  };
+
+  try {
+    const parsed = parseCallbackData(typeof query.data === 'string' ? query.data : '');
+    if (parsed === null) {
+      console.warn('[interaction] unknown callback data, ignored');
+      await answer('无效操作');
+      return;
+    }
+
+    const message = query.message === null || query.message === undefined ? null : query.message;
+    const from = query.from === null || query.from === undefined ? null : query.from;
+    const chatId = Number(message !== null && message.chat !== null && message.chat !== undefined ? message.chat.id : NaN);
+    const userId = Number(from !== null ? from.id : NaN);
+    if (!Number.isFinite(chatId) || !Number.isFinite(userId)) {
+      console.warn('[interaction] callback query missing chat/from, ignored');
+      await answer('无效操作');
+      return;
+    }
+
+    const db = env.DB;
+    const now = unixSeconds();
+    const messageId = message !== null && Number.isFinite(Number(message.message_id)) ? Number(message.message_id) : 0;
+    const updateId = Number.isFinite(Number(update.update_id)) ? Number(update.update_id) : 0;
+
+    // 同一 update 重投直接挡掉（连查询都省）；同一用户重复点击另有 mute_actions 唯一约束兜底。
+    const claimed = await claimUpdate(db, { updateId, chatId, messageId, userId, now });
+    if (!claimed) {
+      console.log(`[interaction] duplicate callback update ${updateId} ignored`);
+      await answer('本次会诊结果已更新');
+      return;
+    }
+
+    const session = await getMuteSession(db, parsed.sessionId);
+    if (session === null) {
+      console.warn(`[interaction] session ${parsed.sessionId} not found`);
+      await answer('病历不存在');
+      return;
+    }
+    if (session.chat_id !== chatId) {
+      console.warn(`[interaction] chat mismatch (session=${session.session_id}, chat=${chatId}, session.chat=${session.chat_id})`);
+      await answer('病历不属于本群');
+      return;
+    }
+
+    // 已出院 / 已关闭：兜底撤按钮（按钮理论上已撤，可能因客户端缓存或竞态仍触发）。
+    if (session.status !== 'active') {
+      await refreshDischargedNotice({ db, token: cfg.botToken, session });
+      await answer('本次会诊已结束');
+      return;
+    }
+
+    // 患者其实已经到期（或已被管理员提前解禁）：不再加减时间，直接按“已出院”收尾。
+    if (now >= session.until_ts) {
+      await markSessionDischarged(db, { sessionId: session.session_id, untilTs: session.until_ts, now });
+      await refreshDischargedNotice({ db, token: cfg.botToken, session });
+      await answer('患者已出院');
+      return;
+    }
+    if (!(await isPatientStillRestricted(cfg.botToken, session.chat_id, session.user_id))) {
+      console.log(`[interaction] session=${session.session_id} patient no longer restricted, treat as discharged`);
+      await markSessionDischarged(db, { sessionId: session.session_id, untilTs: session.until_ts, now });
+      await refreshDischargedNotice({ db, token: cfg.botToken, session });
+      await answer('患者已出院');
+      return;
+    }
+
+    const dayEndTs = dayEndSeconds(new Date(now * 1000), cfg.tzName);
+    /** 本次动作后的 until 快照：0 表示“立即解禁”；加时被当日上限截住时保持旧值。 */
+    let plannedUntilTs = 0;
+    if (parsed.action === ACTION_DOSE) {
+      plannedUntilTs = nextDoseUntil(session.until_ts, now, dayEndTs);
+    } else {
+      const reduced = session.until_ts - DISCHARGE_STEP_SECONDS;
+      plannedUntilTs = reduced <= now + MIN_SAFE_SECONDS ? 0 : reduced;
+    }
+
+    // 抢参与资格：主键冲突（已参与过）会拿到 changes=0 => 重复/互斥点击。
+    const accepted = await addSessionAction(db, {
+      sessionId: session.session_id,
+      userId,
+      action: parsed.action,
+      userName: clickerName(from, message),
+      username: typeof from.username === 'string' ? from.username : '',
+      untilTsAfter: plannedUntilTs,
+      now,
+    });
+    if (!accepted) {
+      const actions = await listSessionActions(db, session.session_id);
+      const mine = actions.find((item) => item.user_id === userId);
+      await answer(rejectToast(mine === undefined ? '' : mine.action, parsed.action));
+      return;
+    }
+
+    if (parsed.action === ACTION_DOSE) {
+      const outcome = await applyDose({ db, token: cfg.botToken, session, now, dayEndTs });
+      if (outcome.status === 'failed') {
+        await dropAction(db, { sessionId: session.session_id, userId, action: ACTION_DOSE });
+        await answer(outcome.toast);
+        return;
+      }
+      await refreshNotice({ db, token: cfg.botToken, session, discharged: outcome.status === 'ended' });
+      await answer(outcome.toast);
+      return;
+    }
+
+    const outcome = await applyDischarge({ db, token: cfg.botToken, session, now });
+    if (outcome.status === 'failed') {
+      await dropAction(db, { sessionId: session.session_id, userId, action: ACTION_DISCHARGE });
+      await answer(outcome.toast);
+      return;
+    }
+    // 真的出院（已解禁）才撤按钮 + 打“患者已出院”；只是减了 1 分钟则保留按钮继续会诊。
+    await refreshNotice({ db, token: cfg.botToken, session, discharged: outcome.status === 'lifted' });
+    await answer(outcome.toast);
+  } catch (err) {
+    console.error('[interaction] handleCallbackQuery failed', err instanceof Error ? err.stack : String(err));
+    await answer('会诊处理失败，请稍后再试');
+  }
+}

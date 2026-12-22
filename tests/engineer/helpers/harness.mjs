@@ -26,6 +26,12 @@ export function createFakeDb(options = {}) {
   const violations = new Map();
   /** @type {Set<number>} 已处理的 update_id */
   const handled = new Set();
+  /** @type {Map<number, any>} session_id -> 互动病历会话行 */
+  const muteSessions = new Map();
+  /** @type {Map<string, any>} `${session_id}|${user_id}` -> 参与记录行 */
+  const muteActions = new Map();
+  /** AUTOINCREMENT 模拟。 */
+  let nextSessionId = 0;
 
   /**
    * @param {string} sql 归一化 SQL。
@@ -65,6 +71,10 @@ export function createFakeDb(options = {}) {
       return { total, users };
     }
     if (sql.startsWith('SELECT 1 AS ok')) return { ok: 1 };
+    if (sql.includes('FROM mute_sessions WHERE session_id = ?')) {
+      const row = muteSessions.get(Number(args[0]));
+      return row === undefined ? null : { ...row };
+    }
     throw new Error(`fake D1: unsupported first() SQL: ${sql}`);
   }
 
@@ -92,6 +102,76 @@ export function createFakeDb(options = {}) {
       }
       return { success: true, meta: { changes } };
     }
+    if (sql.startsWith('INSERT INTO mute_sessions')) {
+      nextSessionId += 1;
+      muteSessions.set(nextSessionId, {
+        session_id: nextSessionId,
+        chat_id: Number(args[0]),
+        user_id: Number(args[1]),
+        notice_chat_id: Number(args[2]),
+        notice_message_id: 0,
+        base_text: String(args[3]),
+        until_ts: Number(args[4]),
+        status: 'active',
+        created_at: Number(args[5]),
+        closed_at: 0,
+      });
+      return { success: true, meta: { changes: 1, last_row_id: nextSessionId } };
+    }
+    if (sql.startsWith('UPDATE mute_sessions SET notice_message_id')) {
+      const row = muteSessions.get(Number(args[1]));
+      if (row === undefined) return { success: true, meta: { changes: 0 } };
+      row.notice_message_id = Number(args[0]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE mute_sessions SET until_ts = ?, status = 'discharged'")) {
+      const row = muteSessions.get(Number(args[2]));
+      if (row === undefined || row.status !== 'active') return { success: true, meta: { changes: 0 } };
+      row.until_ts = Number(args[0]);
+      row.status = 'discharged';
+      row.closed_at = Number(args[1]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('UPDATE mute_sessions SET until_ts = ? WHERE session_id = ? AND status')) {
+      const row = muteSessions.get(Number(args[1]));
+      if (row === undefined || row.status !== 'active' || row.until_ts !== Number(args[2])) {
+        return { success: true, meta: { changes: 0 } };
+      }
+      row.until_ts = Number(args[0]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('UPDATE mute_sessions SET status = ?')) {
+      const row = muteSessions.get(Number(args[2]));
+      if (row === undefined || row.status !== 'active') return { success: true, meta: { changes: 0 } };
+      row.status = String(args[0]);
+      row.closed_at = Number(args[1]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('INSERT OR IGNORE INTO mute_actions')) {
+      const sessionId = Number(args[0]);
+      const userId = Number(args[1]);
+      const key = `${sessionId}|${userId}`;
+      if (muteActions.has(key)) return { success: true, meta: { changes: 0 } };
+      muteActions.set(key, {
+        session_id: sessionId,
+        user_id: userId,
+        action: String(args[2]),
+        user_name: args[3] === undefined ? null : String(args[3]),
+        username: args[4] === undefined ? null : String(args[4]),
+        until_ts_after: Number(args[5]),
+        created_at: Number(args[6]),
+      });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('DELETE FROM mute_actions')) {
+      const key = `${Number(args[0])}|${Number(args[1])}`;
+      const row = muteActions.get(key);
+      if (row === undefined || (args.length > 2 && row.action !== String(args[2]))) {
+        return { success: true, meta: { changes: 0 } };
+      }
+      muteActions.delete(key);
+      return { success: true, meta: { changes: 1 } };
+    }
     throw new Error(`fake D1: unsupported run() SQL: ${sql}`);
   }
 
@@ -106,6 +186,18 @@ export function createFakeDb(options = {}) {
         .filter((row) => row.chat_id === args[0] && row.day === args[1])
         .sort((a, b) => b.count - a.count || b.last_seen - a.last_seen)
         .slice(0, Number(args[2]));
+      return { results: rows, success: true };
+    }
+    if (sql.includes('FROM mute_sessions WHERE chat_id = ?')) {
+      const rows = [...muteSessions.values()]
+        .filter((row) => row.chat_id === Number(args[0]) && row.user_id === Number(args[1]) && row.status === 'active')
+        .sort((a, b) => a.session_id - b.session_id);
+      return { results: rows, success: true };
+    }
+    if (sql.includes('FROM mute_actions WHERE session_id = ?')) {
+      const rows = [...muteActions.values()]
+        .filter((row) => row.session_id === Number(args[0]))
+        .sort((a, b) => a.created_at - b.created_at);
       return { results: rows, success: true };
     }
     throw new Error(`fake D1: unsupported all() SQL: ${sql}`);
@@ -130,6 +222,8 @@ export function createFakeDb(options = {}) {
     prepare: (sql) => statement(normalizeSql(sql)),
     __violations: violations,
     __handled: handled,
+    __muteSessions: muteSessions,
+    __muteActions: muteActions,
   };
 }
 
@@ -178,6 +272,8 @@ export function createTelegramStub(options = {}) {
       return state.failRestrict ? fail(400, 'Bad Request: not enough rights to restrict/unrestrict chat member') : ok(true);
     }
     if (method === 'sendMessage') return ok({ message_id: 1 });
+    if (method === 'answerCallbackQuery') return ok(true);
+    if (method === 'editMessageText') return ok({ message_id: Number(payload.message_id) });
     if (method === 'getWebhookInfo') return ok({ url: 'https://example.com/' });
     if (method === 'setWebhook' || method === 'deleteWebhook') return ok(true);
     return fail(404, `Not Found: method ${method}`);

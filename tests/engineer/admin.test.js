@@ -58,7 +58,7 @@ test('/admin/set 注册 webhook 时带上 secret_token 与 allowed_updates', asy
 
     const payload = stub.payloads('setWebhook')[0];
     assert.equal(payload.url, `${BASE_URL}/`);
-    assert.deepEqual(payload.allowed_updates, ['message', 'edited_message', 'my_chat_member']);
+    assert.deepEqual(payload.allowed_updates, ['message', 'edited_message', 'my_chat_member', 'callback_query']);
     assert.equal(payload.secret_token, 'whsec');
   } finally {
     stub.restore();

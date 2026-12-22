@@ -23,6 +23,21 @@ const MUTED_PERMISSIONS = {
 };
 
 /**
+ * 解禁用的权限表：与 MUTED_PERMISSIONS 一一对应的 14 项，全部显式 true。
+ *
+ * 为什么要写全：`use_independent_chat_permissions: true` 时**未列出的权限按 false 处理**，
+ * 只传 can_send_messages 会让用户丢掉发语音/投票等能力；这也是 Telegram 文档里
+ * “Pass True for all permissions to lift restrictions” 的做法（不传 until_date）。
+ */
+const UNMUTED_PERMISSIONS = {
+  can_send_messages: true, can_send_audios: true, can_send_documents: true,
+  can_send_photos: true, can_send_videos: true, can_send_video_notes: true,
+  can_send_voice_notes: true, can_send_polls: true, can_send_other_messages: true,
+  can_add_web_page_previews: true, can_change_info: true, can_invite_users: true,
+  can_pin_messages: true, can_manage_topics: true,
+};
+
+/**
  * Bot API 返回 ok:false 时抛出的错误，保留 method / error_code / parameters。
  */
 export class TelegramError extends Error {
@@ -180,6 +195,100 @@ export async function tryRestrictMember(token, chatId, userId, untilTs) {
     return true;
   } catch (err) {
     console.error(`[telegram] restrictChatMember failed (chat=${chatId}, user=${userId}): ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * 立即解禁（“申请出院”把剩余时长减到 0 时用）。
+ *
+ * 与 tryRestrictMember 的区别：**不传 until_date**，并把 14 项权限全部显式打开。
+ * 不传 until_date 是 Telegram 的“解除限制”语义；千万别传 0 或当前时刻附近的
+ * until_date —— 那会被当成永久禁言。
+ * @param {string} token Bot Token。
+ * @param {number} chatId 群 ID。
+ * @param {number} userId 用户 ID。
+ * @returns {Promise<boolean>} true 表示解禁成功。
+ */
+export async function tryUnmuteMember(token, chatId, userId) {
+  const payload = {
+    chat_id: chatId,
+    user_id: userId,
+    permissions: UNMUTED_PERMISSIONS,
+    use_independent_chat_permissions: true,
+  };
+  try {
+    await call(token, 'restrictChatMember', payload);
+    return true;
+  } catch (err) {
+    console.error(`[telegram] unmute(restrictChatMember) failed (chat=${chatId}, user=${userId}): ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * 判断错误是否为 Telegram 的 `message is not modified`（HTTP 400）。
+ *
+ * 编辑病历消息时，若内容与键盘都没变化（例如同一用户被重复处理的边缘竞态），
+ * Telegram 会返回 400 —— 这不是失败，应视为“已经是想要的样子”。
+ * @param {unknown} err 捕获到的异常。
+ * @returns {boolean} true 表示内容未变化。
+ */
+export function isMessageNotModifiedError(err) {
+  if (!(err instanceof TelegramError)) return false;
+  if (Number(err.code) !== 400) return false;
+  return /message is not modified/i.test(String(err.description === null || err.description === undefined ? '' : err.description));
+}
+
+/**
+ * 就地编辑消息文本（病历文案刷新 / 撤按钮）。
+ *
+ * 三种结果都只记日志不抛：`message is not modified` 视为成功；其它失败
+ * （消息太旧、被删、无权编辑）记 warn 并返回 false —— 病历按钮刷新失败绝不能
+ * 让 webhook 变成 500。
+ * @param {string} token Bot Token。
+ * @param {number | string} chatId 群 ID。
+ * @param {number} messageId 消息 ID。
+ * @param {string} text 新的 HTML 文本。
+ * @param {Record<string, unknown>} replyMarkup reply_markup（清空键盘传 `{inline_keyboard: []}`）。
+ * @returns {Promise<boolean>} true 表示消息已是目标状态（含“未变化”）。
+ */
+export async function tryEditMessage(token, chatId, messageId, text, replyMarkup) {
+  try {
+    await call(token, 'editMessageText', {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true },
+      reply_markup: replyMarkup,
+    });
+    return true;
+  } catch (err) {
+    if (isMessageNotModifiedError(err)) return true;
+    console.warn(`[telegram] editMessageText failed (chat=${chatId}, msg=${messageId}): ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * 回应按钮回调（不回应的话客户端会一直转圈）。
+ *
+ * 回应的文案只做提示，失败（query 过期、重复回应）只记日志，不影响业务流程。
+ * @param {string} token Bot Token。
+ * @param {string} callbackQueryId 回调 id。
+ * @param {string} [text] 轻提示文案（最多 200 字符，过长 Telegram 会 400）。
+ * @returns {Promise<boolean>} true 表示回应成功。
+ */
+export async function tryAnswerCallbackQuery(token, callbackQueryId, text = '') {
+  const id = String(callbackQueryId === null || callbackQueryId === undefined ? '' : callbackQueryId);
+  if (id === '') return false;
+  const safeText = String(text).slice(0, 200);
+  try {
+    await call(token, 'answerCallbackQuery', { callback_query_id: id, text: safeText });
+    return true;
+  } catch (err) {
+    console.warn(`[telegram] answerCallbackQuery failed (id=${id}): ${err.message}`);
     return false;
   }
 }

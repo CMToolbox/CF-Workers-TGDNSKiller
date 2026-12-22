@@ -66,6 +66,8 @@ function normalizeSql(sql) {
  * - `SELECT user_id ... FROM violations ...`（all，当日排行）
  * - `DELETE FROM violations ...`（run）
  * - `SELECT 1 AS ok`（first，探活）
+ * - 互动病历（0002）：mute_sessions / mute_actions 的建会话、回填消息 id、
+ *   CAS 更新 until_ts、出院/关闭、参与记录 INSERT OR IGNORE（主键冲突 => changes=0）。
  *
  * @returns {any} 伪 D1Database，附 __violations / __handled / __unsupported 供断言。
  */
@@ -74,8 +76,14 @@ export function createFakeDb() {
   const violations = new Map();
   /** @type {Set<number>} 已抢占的 update_id */
   const handled = new Set();
+  /** @type {Map<number, any>} session_id -> 病历会话行 */
+  const muteSessions = new Map();
+  /** @type {Map<string, any>} `${session_id}|${user_id}` -> 参与记录行（主键即唯一约束） */
+  const muteActions = new Map();
   /** @type {string[]} 未支持的 SQL（正常情况下应为空） */
   const unsupported = [];
+  /** AUTOINCREMENT 模拟。 */
+  let nextSessionId = 0;
 
   /** 违规行自增（等价于 ON CONFLICT DO UPDATE SET count = count + 1）。 */
   function upsertViolation(args) {
@@ -116,6 +124,10 @@ export function createFakeDb() {
     }
     if (sql.startsWith('SELECT COALESCE(SUM(count)')) return summarize(args[0], args[1]);
     if (/^SELECT 1(?: AS ok)?$/i.test(sql)) return { ok: 1 };
+    if (sql.includes('FROM mute_sessions WHERE session_id = ?')) {
+      const row = muteSessions.get(Number(args[0]));
+      return row === undefined ? null : { ...row };
+    }
     unsupported.push(`first(): ${sql}`);
     throw new Error(`fake D1: unsupported first() SQL: ${sql}`);
   }
@@ -139,6 +151,77 @@ export function createFakeDb() {
       }
       return { success: true, meta: { changes } };
     }
+    // ---------------- 互动病历（0002）
+    if (sql.startsWith('INSERT INTO mute_sessions')) {
+      nextSessionId += 1;
+      muteSessions.set(nextSessionId, {
+        session_id: nextSessionId,
+        chat_id: Number(args[0]),
+        user_id: Number(args[1]),
+        notice_chat_id: Number(args[2]),
+        notice_message_id: 0,
+        base_text: String(args[3]),
+        until_ts: Number(args[4]),
+        status: 'active',
+        created_at: Number(args[5]),
+        closed_at: 0,
+      });
+      return { success: true, meta: { changes: 1, last_row_id: nextSessionId } };
+    }
+    if (sql.startsWith('UPDATE mute_sessions SET notice_message_id')) {
+      const row = muteSessions.get(Number(args[1]));
+      if (row === undefined) return { success: true, meta: { changes: 0 } };
+      row.notice_message_id = Number(args[0]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith("UPDATE mute_sessions SET until_ts = ?, status = 'discharged'")) {
+      const row = muteSessions.get(Number(args[2]));
+      if (row === undefined || row.status !== 'active') return { success: true, meta: { changes: 0 } };
+      row.until_ts = Number(args[0]);
+      row.status = 'discharged';
+      row.closed_at = Number(args[1]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('UPDATE mute_sessions SET until_ts = ? WHERE session_id = ? AND status')) {
+      const row = muteSessions.get(Number(args[1]));
+      if (row === undefined || row.status !== 'active' || row.until_ts !== Number(args[2])) {
+        return { success: true, meta: { changes: 0 } };
+      }
+      row.until_ts = Number(args[0]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('UPDATE mute_sessions SET status = ?')) {
+      const row = muteSessions.get(Number(args[2]));
+      if (row === undefined || row.status !== 'active') return { success: true, meta: { changes: 0 } };
+      row.status = String(args[0]);
+      row.closed_at = Number(args[1]);
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('INSERT OR IGNORE INTO mute_actions')) {
+      const sessionId = Number(args[0]);
+      const userId = Number(args[1]);
+      const key = `${sessionId}|${userId}`;
+      if (muteActions.has(key)) return { success: true, meta: { changes: 0 } };
+      muteActions.set(key, {
+        session_id: sessionId,
+        user_id: userId,
+        action: String(args[2]),
+        user_name: args[3] === undefined ? null : String(args[3]),
+        username: args[4] === undefined ? null : String(args[4]),
+        until_ts_after: Number(args[5]),
+        created_at: Number(args[6]),
+      });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.startsWith('DELETE FROM mute_actions')) {
+      const key = `${Number(args[0])}|${Number(args[1])}`;
+      const row = muteActions.get(key);
+      if (row === undefined || (args.length > 2 && row.action !== String(args[2]))) {
+        return { success: true, meta: { changes: 0 } };
+      }
+      muteActions.delete(key);
+      return { success: true, meta: { changes: 1 } };
+    }
     unsupported.push(`run(): ${sql}`);
     throw new Error(`fake D1: unsupported run() SQL: ${sql}`);
   }
@@ -150,6 +233,19 @@ export function createFakeDb() {
         .filter((row) => row.chat_id === Number(args[0]) && row.day === String(args[1]))
         .sort((a, b) => b.count - a.count || b.last_seen - a.last_seen)
         .slice(0, Number.isFinite(limit) ? limit : 20);
+      return { results: rows, success: true };
+    }
+    if (sql.includes('FROM mute_sessions WHERE chat_id = ?')) {
+      const rows = [...muteSessions.values()]
+        .filter((row) => row.chat_id === Number(args[0]) && row.user_id === Number(args[1]) && row.status === 'active')
+        .sort((a, b) => a.session_id - b.session_id);
+      return { results: rows, success: true };
+    }
+    if (sql.includes('FROM mute_actions WHERE session_id = ?')) {
+      // Map 迭代顺序 = 插入顺序；V8 的 sort 稳定，created_at 相同也能保持点击顺序。
+      const rows = [...muteActions.values()]
+        .filter((row) => row.session_id === Number(args[0]))
+        .sort((a, b) => a.created_at - b.created_at);
       return { results: rows, success: true };
     }
     unsupported.push(`all(): ${sql}`);
@@ -172,6 +268,10 @@ export function createFakeDb() {
     __violations: violations,
     /** 直接看 update 去重集合。 */
     __handled: handled,
+    /** 互动病历会话表（session_id -> 行）。 */
+    __muteSessions: muteSessions,
+    /** 互动病历参与记录表（`${sessionId}|${userId}` -> 行）。 */
+    __muteActions: muteActions,
     /** 未支持的 SQL 列表。 */
     __unsupported: unsupported,
     /** 取某用户某日的违规行。 */
@@ -193,6 +293,9 @@ export function createFakeDb() {
  * @param {boolean} [options.failDelete] deleteMessage 是否恒失败。
  * @param {boolean} [options.failRestrict] restrictChatMember 是否恒失败。
  * @param {boolean} [options.failGetChatMember] getChatMember 是否网络层失败。
+ * @param {boolean} [options.failEdit] editMessageText 是否恒失败（消息太旧/无权编辑）。
+ * @param {boolean} [options.editNotModified] editMessageText 是否返回 400 message is not modified。
+ * @param {boolean} [options.failAnswer] answerCallbackQuery 是否恒失败（query 过期）。
  * @returns {any} stub 控制器。
  */
 export function createTelegramStub(options = {}) {
@@ -205,6 +308,11 @@ export function createTelegramStub(options = {}) {
     failDelete: options.failDelete === true,
     failRestrict: options.failRestrict === true,
     failGetChatMember: options.failGetChatMember === true,
+    failEdit: options.failEdit === true,
+    editNotModified: options.editNotModified === true,
+    failAnswer: options.failAnswer === true,
+    /** sendMessage 的 message_id 自增序列（多张病历要能区分消息）。 */
+    nextMessageId: 42,
   };
 
   const originalFetch = globalThis.fetch;
@@ -247,7 +355,18 @@ export function createTelegramStub(options = {}) {
       }
       return okBody(true);
     }
-    if (method === 'sendMessage') return okBody({ message_id: 42 });
+    if (method === 'sendMessage') return okBody({ message_id: state.nextMessageId++ });
+    if (method === 'answerCallbackQuery') {
+      if (state.failAnswer) return errBody(400, 'Bad Request: query is too old and response timeout expired');
+      return okBody(true);
+    }
+    if (method === 'editMessageText') {
+      if (state.editNotModified) {
+        return errBody(400, 'Bad Request: message is not modified: specified new message content and reply markup are exactly the same');
+      }
+      if (state.failEdit) return errBody(400, "Bad Request: message can't be edited");
+      return okBody({ message_id: Number(payload.message_id) });
+    }
     if (method === 'getWebhookInfo') return okBody({ url: 'https://example.workers.dev/' });
     if (method === 'setWebhook' || method === 'deleteWebhook') return okBody(true);
     return errBody(404, `Not Found: method ${method}`);
@@ -344,4 +463,48 @@ export function makeGroupUpdate({
 
   const update = { update_id: updateId, [kind]: message };
   return update;
+}
+
+/** 另一个群成员（用来点病历按钮，与患者区分开）。 */
+export const VISITOR_USER = {
+  id: 100000002,
+  is_bot: false,
+  first_name: 'Bob',
+  last_name: 'Li',
+  username: 'bob_li',
+};
+
+/**
+ * 构造一条按钮回调 update（callback_query）。
+ * @param {Object} [params] 参数。
+ * @param {number} [params.updateId] update_id。
+ * @param {string} [params.queryId] callback_query.id。
+ * @param {string} [params.data] callback_data（形如 `mz:d:1`）。
+ * @param {number} [params.messageId] 病历消息 id。
+ * @param {number} [params.chatId] 群 id。
+ * @param {Record<string, any>} [params.from] 点击者。
+ * @returns {Record<string, any>} Telegram update。
+ */
+export function makeCallbackUpdate({
+  updateId = 3001,
+  queryId = 'cbq-1',
+  data = '',
+  messageId = 42,
+  chatId = GROUP_CHAT_ID,
+  from = VISITOR_USER,
+} = {}) {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: queryId,
+      from,
+      message: {
+        message_id: messageId,
+        chat: { id: chatId, type: 'supergroup', title: 'DNS 病房' },
+        date: sec('2026-12-13T02:00:00Z'),
+      },
+      chat_instance: '-1001234567890',
+      data,
+    },
+  };
 }

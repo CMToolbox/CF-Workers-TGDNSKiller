@@ -37,7 +37,7 @@ const ADMIN_WRONG = '654321';
 const CHAT_ID = -1001234567890;
 
 /** 期望 setWebhook 携带的 update 类型。 */
-const ALLOWED_UPDATES = ['message', 'edited_message', 'my_chat_member'];
+const ALLOWED_UPDATES = ['message', 'edited_message', 'my_chat_member', 'callback_query'];
 
 /** 记录哪些测试上下文已经启用过 Date mock（enable 不能重复调用）。 */
 const timersStarted = new WeakSet();

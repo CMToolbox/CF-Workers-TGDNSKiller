@@ -53,8 +53,8 @@ function notice(courses, opts = {}) {
   const until = opts.until ?? clock((opts.base ?? NOW_10AM) + minutes * 60);
   return (
     `👤 <b>患者</b>: <a href="tg://user?id=${TARGET_USER.id}">Alice Wu</a>(<code>${TARGET_USER.id}</code>)\n` +
-    '📋 <b>诊断</b>: 急性 DNS泄露 综合征\n' +
-    `💊 <b>处方</b>: 禁言${courses}个疗程\n` +
+    '📋 <b>确诊</b>: 急性 <b>DNS泄露</b> 综合征\n' +
+    `💊 <b>医嘱</b>: 禁言${courses}个疗程\n` +
     `⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`
   );
 }
@@ -69,8 +69,8 @@ function noticeAdmin(courses, opts = {}) {
   const minutes = opts.minutes ?? courses * 5;
   return (
     `👤 <b>患者</b>: <a href="tg://user?id=${TARGET_USER.id}">Alice Wu</a>(<code>${TARGET_USER.id}</code>)\n` +
-    '📋 <b>诊断</b>: 急性 DNS泄露 综合征\n' +
-    '💊 <b>处方</b>: 记入病案，免予禁言\n' +
+    '📋 <b>确诊</b>: 急性 <b>DNS泄露</b> 综合征\n' +
+    '💊 <b>医嘱</b>: 记入病案，免予禁言\n' +
     `⏱ <b>疗程</b>: 本应${courses}个疗程（${minutes}分钟）`
   );
 }

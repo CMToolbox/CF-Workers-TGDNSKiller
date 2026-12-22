@@ -58,7 +58,7 @@ test('GET /<ADMIN> 触发 setWebhook 并返回 HTML 结果页', async () => {
 
     const setWebhook = stub.payloads('setWebhook');
     assert.equal(setWebhook.length, 1, '确实调用了 setWebhook');
-    assert.deepEqual(setWebhook[0].allowed_updates, ['message', 'edited_message', 'my_chat_member']);
+    assert.deepEqual(setWebhook[0].allowed_updates, ['message', 'edited_message', 'my_chat_member', 'callback_query']);
     assert.equal(setWebhook[0].url, 'https://worker.example.com/', '默认注册当前 origin');
     assert.equal(stub.payloads('getWebhookInfo').length, 1, '成功后顺手查一次 info 做回显');
   } finally {

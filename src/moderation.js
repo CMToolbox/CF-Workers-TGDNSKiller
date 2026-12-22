@@ -1,13 +1,16 @@
 /**
- * @file 核心编排：权限校验 → 关键字匹配 → 去重 → 计数 → 删消息 → 禁言 → 提醒。
+ * @file 核心编排：权限校验 → 关键字匹配 → 去重 → 计数 → 删消息 → 禁言 → 提醒（互动病历）。
  *
  * 取舍：任何单步失败都不向上抛（webhook 必须回 200，否则 Telegram 会一直重投）；
  * 便宜的过滤（chat.type / from / 文本 / 正则）全放最前面，保证不命中的普通消息
  * 零 API 调用、零 D1 写入；权限检查结果按 chat 缓存，否则每条消息多一次 getChatMember。
+ *
+ * `callback_query`（病历按钮点击）在入口最早分流到 interaction.js，不参与上面的任何过滤。
  */
 
-import { bumpViolation, claimUpdate } from './db.js';
+import { attachNoticeMessage, bumpViolation, claimUpdate, closeMuteSession, createMuteSession } from './db.js';
 import { displayName, renderNotice } from './format.js';
+import { buildNoticeKeyboard, closeStaleSessions, handleCallbackQuery } from './interaction.js';
 import { call, getBotId, tryDeleteMessage, tryRestrictMember } from './telegram.js';
 import { coursesFromMinutes, dayEndSeconds, dayKey, getTierMinutes, unixSeconds } from './time.js';
 
@@ -118,23 +121,79 @@ function resolveUntilTs(now, tierMinutes, nowDate, tzName) {
   return untilTs < now + 60 ? now + 60 : untilTs;
 }
 
-/** 发送患者提醒；失败只记日志。原消息已删除，绝不带 reply 参数。 */
-async function trySendNotice({ cfg, chatId, from, minutes, actualMinutes, courses, privileged, untilTs }) {
-  const text = renderNotice({
-    template: cfg.noticeTemplate, userId: from.id, name: displayName(from), reason: cfg.keyword.label,
-    courses, minutes, actualMinutes, privileged, untilTs, tzName: cfg.tzName,
-  });
+/**
+ * 发送患者提醒；失败只记日志。原消息已删除，绝不带 reply 参数。
+ * @param {Object} params 参数。
+ * @param {any} params.cfg 归一化配置。
+ * @param {number} params.chatId 群 ID。
+ * @param {string} params.text 已渲染好的 HTML 文本。
+ * @param {Record<string, unknown>} [params.replyMarkup] inline keyboard（仅互动病历才传）。
+ * @returns {Promise<{ok: boolean, messageId: number}>} 发送结果（含病历消息 id，用于回填会话）。
+ */
+async function trySendNotice({ cfg, chatId, text, replyMarkup }) {
+  const payload = {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    link_preview_options: { is_disabled: true },
+  };
+  if (replyMarkup !== undefined) payload.reply_markup = replyMarkup;
   try {
-    await call(cfg.botToken, 'sendMessage', {
-      chat_id: chatId,
-      text,
-      parse_mode: 'HTML',
-      link_preview_options: { is_disabled: true },
-    });
-    return true;
+    const result = await call(cfg.botToken, 'sendMessage', payload);
+    const messageId = Number(result === null || result === undefined ? NaN : result.message_id);
+    return { ok: true, messageId: Number.isFinite(messageId) && messageId > 0 ? Math.trunc(messageId) : 0 };
   } catch (err) {
     console.error(`[moderation] sendMessage(notice) failed (chat=${chatId}): ${describeError(err)}`);
-    return false;
+    return { ok: false, messageId: 0 };
+  }
+}
+
+/**
+ * 建互动病历会话并返回 session_id。
+ *
+ * 必须先建会话（拿到 session_id）再发消息：按钮里的 callback_data 要带 session_id。
+ * 失败只记日志返回 0 —— 病历照发，只是不挂按钮（互动病历是增强，不是主流程的硬依赖）。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {number} params.chatId 群 ID。
+ * @param {number} params.userId 患者 user id。
+ * @param {string} params.baseText 病历原始 HTML 文本。
+ * @param {number} params.untilTs 本次禁言的解禁时刻。
+ * @param {number} params.now 当前 unix 秒。
+ * @returns {Promise<number>} session_id，失败为 0。
+ */
+async function openSession({ db, chatId, userId, baseText, untilTs, now }) {
+  try {
+    const sessionId = await createMuteSession(db, { chatId, userId, baseText, untilTs, now });
+    if (sessionId <= 0) console.warn(`[moderation] createMuteSession returned no id (chat=${chatId}, user=${userId})`);
+    return sessionId;
+  } catch (err) {
+    console.error(`[moderation] createMuteSession failed (chat=${chatId}, user=${userId}): ${describeError(err)}`);
+    return 0;
+  }
+}
+
+/**
+ * 病历消息发出后的收尾：成功则回填 notice_message_id；失败则把会话关掉。
+ *
+ * 留着 active 但没消息的会话，会让之后的点击全部落到一条不存在的消息上，
+ * 还会白白占着“新病历关闭旧病历”的名单，所以宁可立刻关掉。
+ * @param {Object} params 参数。
+ * @param {any} params.db D1 绑定。
+ * @param {number} params.sessionId 会话 id。
+ * @param {number} params.messageId 病历消息 id（0 表示没发出去）。
+ * @param {number} params.now 当前 unix 秒。
+ * @returns {Promise<void>} 无返回值。
+ */
+async function finalizeSession({ db, sessionId, messageId, now }) {
+  try {
+    if (messageId > 0) {
+      await attachNoticeMessage(db, sessionId, messageId);
+      return;
+    }
+    await closeMuteSession(db, { sessionId, status: 'closed', now });
+  } catch (err) {
+    console.error(`[moderation] finalizeSession failed (session=${sessionId}): ${describeError(err)}`);
   }
 }
 
@@ -170,6 +229,13 @@ export async function handleUpdate(update, env, cfg) {
     if (update === null || typeof update !== 'object' || cfg.botToken === '') return;
     if (env === null || env === undefined || env.DB === undefined) {
       console.error('[moderation] missing D1 binding "DB"');
+      return;
+    }
+
+    // 按钮回调必须最早分流：它既没有 message.text（会被 selectMessage 丢掉），
+    // 也不该走 isCandidateMessage / 关键字匹配 / 权限自检那一整套。
+    if (update.callback_query !== undefined && update.callback_query !== null) {
+      await handleCallbackQuery(update, env, cfg);
       return;
     }
 
@@ -239,10 +305,32 @@ export async function handleUpdate(update, env, cfg) {
       }
       muted = true;
     }
-    await trySendNotice({ cfg, chatId, from, minutes: tierMinutes, actualMinutes, courses, privileged, untilTs });
+
+    const noticeText = renderNotice({
+      template: cfg.noticeTemplate, userId: from.id, name: displayName(from), reason: cfg.keyword.label,
+      courses, minutes: tierMinutes, actualMinutes, privileged, untilTs, tzName: cfg.tzName,
+    });
+
+    // 只有**真的被禁言**的病人才发“互动病历”（挂按钮 + 建会话）；管理员通知保持原样无按钮。
+    let sessionId = 0;
+    if (muted) {
+      // 同一患者同一天再次犯病：先把此前还 active 的旧病历关掉（撤按钮 + 提示已出院），失败只记日志。
+      await closeStaleSessions({ db: env.DB, token: cfg.botToken, chatId, userId, now });
+      sessionId = await openSession({ db: env.DB, chatId, userId, baseText: noticeText, untilTs, now });
+    }
+
+    const notice = await trySendNotice({
+      cfg,
+      chatId,
+      text: noticeText,
+      replyMarkup: sessionId > 0 ? buildNoticeKeyboard(sessionId) : undefined,
+    });
+    if (sessionId > 0) await finalizeSession({ db: env.DB, sessionId, messageId: notice.messageId, now });
+
     console.log(
       `[moderation] chat=${chatId} user=${userId} day=${day} count=${count} tier=${tierMinutes}min ` +
-        `actual=${actualMinutes}min until=${untilTs} privileged=${privileged} muted=${muted}`,
+        `actual=${actualMinutes}min until=${untilTs} privileged=${privileged} muted=${muted} ` +
+        `session=${sessionId} notice=${notice.messageId}`,
     );
   } catch (err) {
     console.error('[moderation] handleUpdate failed', err instanceof Error ? err.stack : String(err));
