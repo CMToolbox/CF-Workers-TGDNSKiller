@@ -331,3 +331,4 @@ npm run dry-run                      # wrangler deploy --dry-run 打包校验（
 
 **计数为什么不是按 UTC 归零？**
 `day` 用 `TZ_NAME`（默认 `Asia/Shanghai`）的本地日期，用 `Intl.formatToParts` 计算，不依赖 Worker 机器的时区。
+
