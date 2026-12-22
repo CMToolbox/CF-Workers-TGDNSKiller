@@ -189,6 +189,23 @@ test('按钮：仅“已禁言患者”的病历挂两个按钮，管理员通�
   assert.equal(adminCtx.db.__muteSessions.size, 0, '管理员不建病历会话');
 });
 
+/**
+ * 把病历卡里「疗程」行改写成期望的算式（其余行原样保留）。
+ *
+ * 病历卡片每次刷新都会按净点击次数重算这一行，所以断言不能直接拿 base_text 比，
+ * 而要用这个 helper 构造期望正文，顺带把「换行/其余行没被破坏」也钉住。
+ * @param {string} baseText 病历原文（默认模板）。
+ * @param {string} minutes 期望的分钟算式，如 `5+1` / `5-1` / `5`。
+ * @param {string} until 期望的“自动出院”时刻 HH:MM。
+ * @returns {string} 期望的病历正文。
+ */
+function dosageCard(baseText, minutes, until) {
+  return baseText.replace(
+    /⏱ <b>疗程<\/b>: \d+分钟（[^（）]* 自动出院）/,
+    `⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`,
+  );
+}
+
 // ------------------------------------------------ 2. 加大药量
 
 test('加大药量：until_ts +60，病历追加会诊名单并保留键盘', async (t) => {
@@ -212,8 +229,9 @@ test('加大药量：until_ts +60，病历追加会诊名单并保留键盘', as
   assert.deepEqual(edited.link_preview_options, { is_disabled: true });
   assert.equal(
     edited.text,
-    `${session.base_text}\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`,
-    '追加一行专家会诊名单，人名走 userMention',
+    // until = NOW+360 → 上海 10:06；「疗程」行从 5分钟 变成 5+1分钟。
+    `${dosageCard(session.base_text, '5+1', '10:06')}\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`,
+    '追加一行专家会诊名单，人名走 userMention；疗程行显示 5+1分钟',
   );
   assert.deepEqual(edited.reply_markup, buildNoticeKeyboard(session.session_id), '未出院，键盘保留');
 
@@ -248,7 +266,11 @@ test('加大药量：已顶到当日 23:59:59 时名单照记但时长不变，�
   assert.equal(ctx.db.__muteActions.size, 1, '仍记录该用户的“专家会诊”名单');
 
   const edited = ctx.stub.last('editMessageText');
-  assert.equal(edited.text, `${session.base_text}\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`);
+  assert.equal(
+    edited.text,
+    // 时长没变（until = 次日 00:00），但点击确实发生过 → 疗程行按净点击写 5+1分钟。
+    `${dosageCard(session.base_text, '5+1', '00:00')}\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`,
+  );
   assert.match(ctx.stub.last('answerCallbackQuery').text, /上限/, '要告诉点击者时长没变');
 });
 
@@ -267,7 +289,11 @@ test('申请出院：减 60 秒后仍有余量时改为新 until，保留按钮�
   assert.equal(restricts[1].user_id, TARGET_USER.id);
 
   const edited = ctx.stub.last('editMessageText');
-  assert.equal(edited.text, `${session.base_text}\n🏠 <b>患者家属</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`);
+  assert.equal(
+    edited.text,
+    // until = NOW+240 → 上海 10:04；疗程行变成 5-1分钟。
+    `${dosageCard(session.base_text, '5-1', '10:04')}\n🏠 <b>患者家属</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`,
+  );
   assert.ok(!edited.text.includes('患者已出院'), '还有余量，不能写出院提示');
   assert.deepEqual(edited.reply_markup, buildNoticeKeyboard(session.session_id), '按钮保留，后面的人还能点');
 
@@ -298,7 +324,8 @@ test('申请出院：减到 30 秒安全线以内立即解禁，撤按钮并打�
   const edited = ctx.stub.last('editMessageText');
   assert.equal(
     edited.text,
-    `${session.base_text}\n🏠 <b>患者家属</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}${DISCHARGED_SUFFIX}`,
+    // 立即解禁：时间落到解禁时刻（NOW+270 → 10:04），疗程行仍保留 5-1分钟 的算式。
+    `${dosageCard(session.base_text, '5-1', '10:04')}\n🏠 <b>患者家属</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}${DISCHARGED_SUFFIX}`,
   );
   assert.deepEqual(edited.reply_markup, { inline_keyboard: [] }, '出院必须撤掉键盘');
 
@@ -352,10 +379,11 @@ test('名单：不同用户可分别点两种按钮，按点击顺序累积、�
   const edited = ctx.stub.last('editMessageText');
   assert.equal(
     edited.text,
-    `${session.base_text}` +
+    // 净点击 +1（两次加药 - 一次申请出院）→ 5+1分钟，until = NOW+360 → 10:06。
+    `${dosageCard(session.base_text, '5+1', '10:06')}` +
       `\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}、${userMention(CAROL.id, 'Carol')}` +
       `\n🏠 <b>患者家属</b>: ${userMention(DAVE.id, 'Dave')}`,
-    '两行互不排斥，各自按点击顺序',
+    '两行互不排斥，各自按点击顺序；疗程行只显示净增量',
   );
   assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 360, '+60 +60 -60 = +60');
   assert.deepEqual(edited.reply_markup, buildNoticeKeyboard(session.session_id));
@@ -561,4 +589,100 @@ test('同一回调 update 重投：幂等（时长只加一次，但仍会回一
   assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 360);
   assert.equal(ctx.db.__muteActions.size, 1);
   assert.equal(ctx.stub.count('answerCallbackQuery'), answersAfterFirst + 1, '重投也要回一次 toast，否则客户端一直转圈');
+});
+
+// ------------------------------------------------ 8. 疗程算式（5+1分钟 / 5-1分钟）
+
+test('疗程算式：首次仍是 5分钟，加大药量累加成 5+1 / 5+2，申请出院回落成 5+1', async (t) => {
+  const ctx = setup(t);
+  await deliver(ctx, hit(1));
+  const session = lastSession(ctx.db);
+  assert.match(
+    ctx.stub.last('sendMessage').text,
+    /⏱ <b>疗程<\/b>: 5分钟（10:05 自动出院）/,
+    '初始病历（无人点击）保持原样的 5分钟',
+  );
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: VISITOR_USER }));
+  assert.match(
+    ctx.stub.last('editMessageText').text,
+    /⏱ <b>疗程<\/b>: 5\+1分钟（10:06 自动出院）/,
+    '加药一次：5+1分钟，括号时间同步到 10:06',
+  );
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: CAROL }));
+  assert.match(
+    ctx.stub.last('editMessageText').text,
+    /⏱ <b>疗程<\/b>: 5\+2分钟（10:07 自动出院）/,
+    '再加药一次：5+2分钟',
+  );
+
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: DAVE }));
+  assert.match(
+    ctx.stub.last('editMessageText').text,
+    /⏱ <b>疗程<\/b>: 5\+1分钟（10:06 自动出院）/,
+    '有人申请出院：净 +1 → 5+1分钟',
+  );
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 360, '+60 +60 -60 = +60');
+  assert.equal(session.base_text.includes('5+'), false, 'base_text 保持原始模板，不被回写');
+});
+
+test('疗程算式：净点击为 0 时回落到 5分钟（一加一减抵消）', async (t) => {
+  const ctx = setup(t);
+  await deliver(ctx, hit(1));
+  const session = lastSession(ctx.db);
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: VISITOR_USER }));
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: CAROL }));
+
+  const edited = ctx.stub.last('editMessageText');
+  assert.equal(
+    edited.text,
+    `${dosageCard(session.base_text, '5', '10:05')}\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}` +
+      `\n🏠 <b>患者家属</b>: ${userMention(CAROL.id, 'Carol')}`,
+    '净 0 时疗程行回到 5分钟（时间也回到 10:05）',
+  );
+});
+
+test('疗程算式：出院后仍保留算式并带“患者已出院”，时间落到解禁时刻', async (t) => {
+  const ctx = setup(t);
+  await deliver(ctx, hit(1));
+  const session = lastSession(ctx.db);
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: VISITOR_USER }));
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: CAROL }));
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 420, '前置条件：两次加药 = +120');
+
+  // 走到 10:06:20（until 只剩 40 秒）：再减 60 秒落进 30 秒安全线 → 立即解禁。
+  t.mock.timers.setTime((NOW + 380) * 1000);
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: DAVE }));
+
+  const edited = ctx.stub.last('editMessageText');
+  assert.equal(
+    edited.text,
+    `${dosageCard(session.base_text, '5+1', '10:06')}` +
+      `\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}、${userMention(CAROL.id, 'Carol')}` +
+      `\n🏠 <b>患者家属</b>: ${userMention(DAVE.id, 'Dave')}${DISCHARGED_SUFFIX}`,
+    '出院后算式仍保留（净 +1 → 5+1分钟），时间取解禁时刻',
+  );
+  assert.deepEqual(edited.reply_markup, { inline_keyboard: [] }, '出院必须撤掉键盘');
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).status, 'discharged');
+});
+
+test('疗程算式：自定义模板没有“疗程”行时，改写被跳过（原文一字不动）', async (t) => {
+  const ctx = setup(t, {
+    env: { NOTICE_TEMPLATE: '患者: {user}(<code>{id}</code>)\n因{reason}犯病，禁言{courses}个疗程' },
+  });
+  await deliver(ctx, hit(1));
+  const session = lastSession(ctx.db);
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id }));
+
+  const edited = ctx.stub.last('editMessageText');
+  assert.equal(
+    edited.text,
+    `${session.base_text}\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}`,
+    '模板里没有“疗程”行 → 只追加名单行，不凭空插入时间',
+  );
+  assert.ok(!edited.text.includes('自动出院'), '自定义模板不得被塞进默认模板的文案');
 });

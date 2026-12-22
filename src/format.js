@@ -35,13 +35,50 @@ const HTML_ENTITIES = {
 const PLACEHOLDER_RE = /\{([a-zA-Z_]+)\}/g;
 
 /**
- * 转义 HTML 敏感字符。
+ * Unicode 双向控制字符（bidi control characters）。
+ *
+ * 覆盖：U+061C (ALM)、U+200E (LRM)、U+200F (RLM)、U+202A–U+202E (LRE/RLE/PDF/LRO/RLO)、
+ * U+2066–U+2069 (LRI/RLI/FSI/PDI)。
+ *
+ * 为什么要清：昵称里混入这些不可见字符（实测线上有 U+2067 RIGHT-TO-LEFT ISOLATE）时，
+ * Telegram 客户端按 Unicode 双向算法排版，会把同一行后面的 `(88999176)` 重排到名字**前面**，
+ * 看起来像“模板写反了”。渲染前剔除即可让昵称无法再污染整行方向。
+ * 注意：零宽连接符 ZWJ（U+200D）等合法字符不在清理范围内。
+ */
+const BIDI_CONTROL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/** HTML 敏感字符匹配。 */
+const HTML_SENSITIVE_RE = /[&<>"']/g;
+
+/**
+ * 剔除文本里的 Unicode 双向控制字符。
+ * @param {unknown} value 任意值。
+ * @returns {string} 去掉 bidi 控制字符后的字符串。
+ */
+export function stripBidiControls(value) {
+  if (value === null || value === undefined) return '';
+  return String(value).replace(BIDI_CONTROL_RE, '');
+}
+
+/**
+ * 转义 HTML 敏感字符（并先剔除 bidi 控制字符）。
+ *
+ * 这是所有渲染文本的统一出口（昵称、{reason}、状态页字段、webhook 诊断信息），
+ * 因此 bidi 清理放这里即可覆盖病历患者行、会诊/家属名单、旧病历关闭、管理员通知等全部路径。
+ * 反过来说：落库用的原始数据（violations.user_name 等）不走这里，保持原值以便取证。
  * @param {unknown} value 任意值。
  * @returns {string} 转义后的字符串。
  */
 export function escapeHtml(value) {
   if (value === null || value === undefined) return '';
-  return String(value).replace(/[&<>"']/g, (ch) => HTML_ENTITIES[ch]);
+  const text = String(value);
+  const stripped = text.replace(BIDI_CONTROL_RE, '');
+  // 剔除控制符后往往会留下悬空的首尾空白（`\u2067喵\u2067喵\u2067 \u2067` → `喵喵 `），
+  // 这种情况下顺手 trim 掉；但只允许在**原文首尾本来就没有空白**时才 trim ——
+  // 否则会连带剥掉调用方传入的合法首尾空格（如 `' Alice\u2067'` 必须仍是 `' Alice'`）。
+  // 输入不含 bidi 控制符时（stripped === text）逐字节走旧逻辑，语义完全不变。
+  const normalized = stripped === text ? text : text === text.trim() ? stripped.trim() : stripped;
+  return normalized.replace(HTML_SENSITIVE_RE, (ch) => HTML_ENTITIES[ch]);
 }
 
 /**

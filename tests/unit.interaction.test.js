@@ -135,3 +135,159 @@ test('rejectToast：重复与互斥点击给出不同措辞', () => {
   assert.equal(rejectToast(ACTION_DISCHARGE, ACTION_DISCHARGE), '您已参与过本次会诊');
   assert.equal(rejectToast('', ACTION_DOSE), '您已参与过本次会诊', '查不到旧记录也按已参与处理');
 });
+
+// ------------------------------------------------ 疗程算式（默认模板卡片）
+
+/** 默认模板渲染出来的病历卡：疗程行 = 5分钟 / 12:06。 */
+const CARD =
+  '👤 <b>患者</b>: <a href="tg://user?id=1">Alice</a>(<code>1</code>)\n' +
+  '📋 <b>确诊</b>: 急性 <b>DNS泄露</b> 综合征\n' +
+  '💊 <b>医嘱</b>: 禁言1个疗程\n' +
+  '⏱ <b>疗程</b>: 5分钟（12:06 自动出院）';
+
+/** 上海 12:06 对应的 unix 秒（与 CARD 里的时间同刻）。 */
+const UNTIL_1206 = Math.floor(Date.parse('2026-12-13T04:06:00Z') / 1000);
+
+/**
+ * 构造期望的病历卡：只替换「疗程」行的分钟算式与时刻。
+ * @param {string} minutes 分钟算式，如 `5+1` / `5-1` / `5`。
+ * @param {string} until HH:MM。
+ * @returns {string} 期望正文。
+ */
+function card(minutes, until) {
+  return CARD.replace(
+    /⏱ <b>疗程<\/b>: 5分钟（12:06 自动出院）/,
+    `⏱ <b>疗程</b>: ${minutes}分钟（${until} 自动出院）`,
+  );
+}
+
+/**
+ * 一条参与记录。
+ * @param {number} userId 用户 id。
+ * @param {string} action 动作。
+ * @returns {{user_id: number, action: string, user_name: string, username: string}} 记录。
+ */
+function participant(userId, action) {
+  return { user_id: userId, action, user_name: `U${userId}`, username: '' };
+}
+
+test('疗程算式：无点击时一个字都不改（即使传了 untilTs 也没变化）', () => {
+  assert.equal(renderSessionText({ baseText: CARD, actions: [] }), CARD);
+  assert.equal(renderSessionText({ baseText: CARD, actions: [], untilTs: UNTIL_1206, tzName: 'Asia/Shanghai' }), CARD);
+  assert.equal(
+    renderSessionText({ baseText: CARD, actions: [], discharged: true, untilTs: UNTIL_1206, tzName: 'Asia/Shanghai' }),
+    `${CARD}\n\n🏥 <b>患者已出院</b>`,
+  );
+});
+
+test('疗程算式：加大药量累加 +1 / +2，括号时间跟着 untilTs 走', () => {
+  const one = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DOSE)],
+    untilTs: UNTIL_1206 + 60,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(one.startsWith(card('5+1', '12:07')), `实际：${one}`);
+  assert.ok(one.includes(`🩺 <b>专家会诊</b>: ${userMention(1, 'U1')}`), '名单行照旧追加');
+
+  const two = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DOSE), participant(2, ACTION_DOSE)],
+    untilTs: UNTIL_1206 + 120,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(two.startsWith(card('5+2', '12:08')), `实际：${two}`);
+});
+
+test('疗程算式：申请出院对称显示 -1 / -2', () => {
+  const one = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DISCHARGE)],
+    untilTs: UNTIL_1206 - 60,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(one.startsWith(card('5-1', '12:05')), `实际：${one}`);
+
+  const two = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DISCHARGE), participant(2, ACTION_DISCHARGE)],
+    untilTs: UNTIL_1206 - 120,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(two.startsWith(card('5-2', '12:04')), `实际：${two}`);
+});
+
+test('疗程算式：一加一减净 0 时回落到 5分钟（时间仍同步到当前 until）', () => {
+  const text = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DOSE), participant(2, ACTION_DISCHARGE)],
+    untilTs: UNTIL_1206,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(text.startsWith(card('5', '12:06')), `实际：${text}`);
+  assert.ok(!text.includes('+0') && !text.includes('-0'), '净 0 不得写出 +0 / -0');
+});
+
+test('疗程算式：基准分钟取原文里的数字（10分钟卡 → 10+1分钟）', () => {
+  const card10 = CARD.replace('5分钟（12:06 自动出院）', '10分钟（12:06 自动出院）');
+  const text = renderSessionText({
+    baseText: card10,
+    actions: [participant(1, ACTION_DOSE)],
+    untilTs: UNTIL_1206 + 60,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(text.startsWith(card10.replace('10分钟（12:06 自动出院）', '10+1分钟（12:07 自动出院）')), `实际：${text}`);
+});
+
+test('疗程算式：时刻按 tzName 渲染（同一 untilTs 在 UTC 下是 04:06）', () => {
+  const text = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DOSE)],
+    untilTs: UNTIL_1206,
+    tzName: 'UTC',
+  });
+  assert.ok(text.startsWith(card('5+1', '04:06')), `实际：${text}`);
+});
+
+test('疗程算式：untilTs 缺失/非法时保留原文时间，只改分钟算式', () => {
+  for (const untilTs of [undefined, 0, -1, Number.NaN, 'abc', null]) {
+    const text = renderSessionText({
+      baseText: CARD,
+      actions: [participant(1, ACTION_DOSE)],
+      untilTs,
+    });
+    assert.ok(text.startsWith(card('5+1', '12:06')), `untilTs=${String(untilTs)} 时实际：${text}`);
+    assert.ok(!text.includes('NaN'), '不得渲染出 NaN 时间');
+  }
+});
+
+test('疗程算式：baseText 不是默认模板（没有“疗程”行）时不崩、不改原文', () => {
+  const custom = '患者: <a href="tg://user?id=1">Alice</a>(<code>1</code>)\n因DNS泄露犯病，禁言1个疗程';
+  const text = renderSessionText({
+    baseText: custom,
+    actions: [participant(1, ACTION_DOSE)],
+    untilTs: UNTIL_1206 + 60,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.equal(text, `${custom}\n🩺 <b>专家会诊</b>: ${userMention(1, 'U1')}`, '自定义模板原文一字不动');
+  assert.ok(!text.includes('自动出院'));
+
+  // 空/缺失 baseText 也不能抛异常。
+  assert.equal(renderSessionText({ baseText: '', actions: [] }), '');
+  assert.equal(renderSessionText({ baseText: undefined, actions: [] }), '');
+});
+
+test('疗程算式：已出院时照旧保留算式与出院提示', () => {
+  const text = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DOSE), participant(2, ACTION_DISCHARGE)],
+    discharged: true,
+    untilTs: UNTIL_1206 + 60,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.equal(
+    text,
+    `${card('5', '12:07')}\n🩺 <b>专家会诊</b>: ${userMention(1, 'U1')}` +
+      `\n🏠 <b>患者家属</b>: ${userMention(2, 'U2')}\n\n🏥 <b>患者已出院</b>`,
+  );
+});

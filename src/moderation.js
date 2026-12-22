@@ -315,7 +315,7 @@ export async function handleUpdate(update, env, cfg) {
     let sessionId = 0;
     if (muted) {
       // 同一患者同一天再次犯病：先把此前还 active 的旧病历关掉（撤按钮 + 提示已出院），失败只记日志。
-      await closeStaleSessions({ db: env.DB, token: cfg.botToken, chatId, userId, now });
+      await closeStaleSessions({ db: env.DB, token: cfg.botToken, chatId, userId, now, tzName: cfg.tzName });
       sessionId = await openSession({ db: env.DB, chatId, userId, baseText: noticeText, untilTs, now });
     }
 

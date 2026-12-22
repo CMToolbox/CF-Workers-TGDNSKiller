@@ -12,6 +12,11 @@
  * 申请出院 = `旧 until - 60`，减到不足以安全设置（<= now+30s）就立即解禁。
  * 注意解禁路径**不能**套用 resolveUntilTs 的 now+60 抬升逻辑，否则点“申请出院”反而延长时间。
  *
+ * 卡片上的「疗程」行（`⏱ <b>疗程</b>: 5分钟（10:05 自动出院）`）在每次刷新时按
+ * **净点击次数**重算成算式（`5+1分钟` / `5-2分钟`，净 0 回落到 `5分钟`），括号里的时刻
+ * 同步成当前真实的 until。base_text 永远保持原始模板，不回写，所以多次刷新不会叠加漂移；
+ * 运维自定义模板匹配不到该行时只跳过替换，绝不改动原文。
+ *
  * ── 并发不变量（DB 是唯一事实源）──────────────────────────────────────────────
  * `mute_sessions.until_ts / status` 的唯一写入口是 CAS（`WHERE status='active' AND until_ts=?`
  * 或 `WHERE status='active'`）。顺序是「先读 → 算目标 → 调 Telegram → CAS 抢占」，因此一旦
@@ -45,9 +50,9 @@ import {
   markSessionDischarged,
   removeSessionAction,
 } from './db.js';
-import { displayName, userMention } from './format.js';
+import { displayName, stripBidiControls, userMention } from './format.js';
 import { call, tryAnswerCallbackQuery, tryEditMessage, tryRestrictMember, tryUnmuteMember } from './telegram.js';
-import { dayEndSeconds, unixSeconds } from './time.js';
+import { dayEndSeconds, formatClock, unixSeconds } from './time.js';
 
 /** 参与动作：加大药量（+1 分钟）。 */
 export const ACTION_DOSE = 'dose';
@@ -75,6 +80,81 @@ const DISCHARGED_SUFFIX = '\n\n🏥 <b>患者已出院</b>';
 
 /** 名单为空时的兜底显示名（与 format.displayName 同口径）。 */
 const FALLBACK_NAME = '无名氏';
+
+/** 时区兜底值（与 config / time 保持一致）。 */
+const FALLBACK_TZ_NAME = 'Asia/Shanghai';
+
+/**
+ * 病历正文里「疗程」行的替换目标（只认默认模板渲染出来的那一种形态）：
+ * `⏱ <b>疗程</b>: 5分钟（10:05 自动出院）`。
+ * 运维自定义模板匹配不到就跳过替换 —— 绝不能把别人的模板改坏。
+ * 注意不加 g 标志：本正则会被多次复用，带 g 会留下 lastIndex 状态。
+ */
+const DOSAGE_LINE_RE = /⏱ <b>疗程<\/b>: (\d+)分钟（([^（）]*) 自动出院）/;
+
+/**
+ * 把「疗程」行改写成带净增量的算式，并把括号里的时刻同步成当前真实的 until。
+ *
+ * 口径：基础分钟取原文里匹配到的数字（如 5），不按点击次数倒推；
+ * 净增量 = 加大药量次数 - 申请出院次数，正数写 `+n`、负数写 `-n`、0 则不带符号。
+ * 净增量为 0 且时刻也没变时一个字符都不动，避免产生“无意义编辑”。
+ * @param {string} text 病历正文。
+ * @param {number} net 净点击次数（dose 次数 - discharge 次数）。
+ * @param {number} untilTs 当前直到时刻（unix 秒）；非法/<=0 表示拿不到，保留原文时间。
+ * @param {string} tzName 渲染时刻用的 IANA 时区。
+ * @returns {string} 改写后的正文（匹配不到时原样返回）。
+ */
+function applyDosageDelta(text, net, untilTs, tzName) {
+  const match = DOSAGE_LINE_RE.exec(text);
+  if (match === null) return text;
+
+  const baseMinutes = match[1];
+  const originUntil = match[2];
+
+  const seconds = Number(untilTs);
+  const untilText = Number.isFinite(seconds) && seconds > 0 ? formatClock(seconds, tzName) : originUntil;
+  const delta = Number.isFinite(net) ? Math.trunc(net) : 0;
+  const signed = delta === 0 ? '' : delta > 0 ? `+${delta}` : `-${Math.abs(delta)}`;
+
+  if (signed === '' && untilText === originUntil) return text;
+
+  const line = `⏱ <b>疗程</b>: ${baseMinutes}${signed}分钟（${untilText} 自动出院）`;
+  return text.slice(0, match.index) + line + text.slice(match.index + match[0].length);
+}
+
+/**
+ * 归一化时区名：空值/非字符串一律回落默认时区，避免 Intl 拿到空串。
+ * @param {unknown} tzName 候选时区名。
+ * @returns {string} 可安全使用的时区名。
+ */
+function normalizeTzName(tzName) {
+  const value = typeof tzName === 'string' ? tzName.trim() : '';
+  return value === '' ? FALLBACK_TZ_NAME : value;
+}
+
+/**
+ * 结束分支刷新病历用的 until 快照（会话可能已被并发结束/删掉）。
+ * @param {any | null} fresh CAS 落空后重读到的会话对象。
+ * @returns {number} 合法的 until_ts；拿不到就返回 0（渲染时保留原文时间）。
+ */
+function resolveEndedUntil(fresh) {
+  if (fresh === null || fresh === undefined) return 0;
+  const value = Number(fresh.until_ts);
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+}
+
+/**
+ * 刷新病历用的 until 快照：优先用本次动作的结果值，缺失/非法时退回会话里的原值。
+ * @param {any} outcome applyDose / applyDischarge 的返回值（含 untilTs）。
+ * @param {any} session 会话对象。
+ * @returns {number} until 快照（unix 秒），0 表示两个来源都拿不到。
+ */
+function refreshUntil(outcome, session) {
+  const applied = Number(outcome === null || outcome === undefined ? NaN : outcome.untilTs);
+  if (Number.isFinite(applied) && applied > 0) return Math.trunc(applied);
+  const fallback = Number(session === null || session === undefined ? NaN : session.until_ts);
+  return Number.isFinite(fallback) && fallback > 0 ? Math.trunc(fallback) : 0;
+}
 
 /**
  * 把异常压成一行可读文本。
@@ -160,13 +240,25 @@ function clickerName(from, message) {
  * 名单行按点击时间顺序累积；两种名单互不排斥（不同用户可以分别点两种），
  * 但同一个用户只会出现在其中一行（由 `mute_actions` 主键保证）。
  * 没有任何点击时不追加空行。
+ *
+ * 「疗程」行（默认模板的 `5分钟（10:05 自动出院）`）会按**净点击次数**改写成
+ * 算式（`5+1分钟` / `5-1分钟`），并把括号里的时刻同步成当前真实的 until；
+ * 每次渲染都从原始 baseText 重算，绝不回写 base_text，所以不会叠加漂移。
  * @param {Object} params 参数。
- * @param {string} params.baseText 病历原始 HTML 文本。
+ * @param {string} params.baseText 病历原始 HTML 文本（保持原始模板，不被改写；渲染前会剔除 bidi 控制符）。
  * @param {Array<any>} params.actions 参与记录（按点击时间升序）。
  * @param {boolean} [params.discharged] 是否追加“患者已出院”。
+ * @param {number} [params.untilTs] 当前直到时刻（unix 秒）；0/非法则保留原文时间。
+ * @param {string} [params.tzName] 渲染时刻用的 IANA 时区（缺省 Asia/Shanghai）。
  * @returns {string} 可直接以 parse_mode=HTML 编辑的文本。
  */
-export function renderSessionText({ baseText, actions, discharged = false }) {
+export function renderSessionText({
+  baseText,
+  actions,
+  discharged = false,
+  untilTs = 0,
+  tzName = FALLBACK_TZ_NAME,
+}) {
   const list = Array.isArray(actions) ? actions : [];
   const doseMentions = [];
   const dischargeMentions = [];
@@ -177,7 +269,12 @@ export function renderSessionText({ baseText, actions, discharged = false }) {
     else if (item.action === ACTION_DISCHARGE) dischargeMentions.push(mention);
   }
 
-  let text = baseText === null || baseText === undefined ? '' : String(baseText);
+  // 存量病历的 base_text 是历史渲染结果，可能已经把昵称里的 bidi 控制符（U+2067 等）烘焙进来；
+  // 这里先剥离再渲染，历史卡片在下次按钮刷新 / 关闭重渲染时自动自愈，无需数据迁移。
+  // 注意只剔控制符、不 trim 正文：模板里的换行与缩进必须原样保留。
+  let text = stripBidiControls(baseText);
+  // 净点击次数即“加了多少分钟”：dose 记 +1、discharge 记 -1，两者抵消。
+  text = applyDosageDelta(text, doseMentions.length - dischargeMentions.length, untilTs, normalizeTzName(tzName));
   if (doseMentions.length > 0) text += `\n🩺 <b>专家会诊</b>: ${doseMentions.join('、')}`;
   if (dischargeMentions.length > 0) text += `\n🏠 <b>患者家属</b>: ${dischargeMentions.join('、')}`;
   if (discharged) text += DISCHARGED_SUFFIX;
@@ -203,13 +300,28 @@ export function rejectToast(existingAction, wantedAction) {
  * @param {string} params.token Bot Token。
  * @param {any} params.session 会话对象。
  * @param {boolean} params.discharged 是否按“已出院”渲染（清空键盘 + 追加提示）。
+ * @param {number} [params.untilTs] 当前直到时刻（unix 秒），用于同步「疗程」行的时间。
+ * @param {string} [params.tzName] 渲染时刻用的 IANA 时区（缺省 Asia/Shanghai）。
  * @returns {Promise<boolean>} true 表示消息已是目标状态（含“内容未变化”）。
  */
-async function refreshNotice({ db, token, session, discharged }) {
+async function refreshNotice({
+  db,
+  token,
+  session,
+  discharged,
+  untilTs = 0,
+  tzName = FALLBACK_TZ_NAME,
+}) {
   if (session.notice_message_id <= 0) return false;
   try {
     const actions = await listSessionActions(db, session.session_id);
-    const text = renderSessionText({ baseText: session.base_text, actions, discharged });
+    const text = renderSessionText({
+      baseText: session.base_text,
+      actions,
+      discharged,
+      untilTs,
+      tzName,
+    });
     const markup = discharged ? EMPTY_KEYBOARD : buildNoticeKeyboard(session.session_id);
     const chatId = session.notice_chat_id > 0 ? session.notice_chat_id : session.chat_id;
     return await tryEditMessage(token, chatId, session.notice_message_id, text, markup);
@@ -225,10 +337,20 @@ async function refreshNotice({ db, token, session, discharged }) {
  * @param {any} params.db D1 绑定。
  * @param {string} params.token Bot Token。
  * @param {any} params.session 会话对象。
+ * @param {number} [params.untilTs] 当前直到时刻；缺省用会话里的 until_ts。
+ * @param {string} [params.tzName] 渲染时刻用的 IANA 时区（缺省 Asia/Shanghai）。
  * @returns {Promise<boolean>} true 表示编辑成功（或无需编辑）。
  */
-async function refreshDischargedNotice({ db, token, session }) {
-  return refreshNotice({ db, token, session, discharged: true });
+async function refreshDischargedNotice({ db, token, session, untilTs, tzName = FALLBACK_TZ_NAME }) {
+  const resolvedUntil = untilTs === undefined || untilTs === null ? session.until_ts : untilTs;
+  return refreshNotice({
+    db,
+    token,
+    session,
+    discharged: true,
+    untilTs: resolvedUntil,
+    tzName,
+  });
 }
 
 /**
@@ -358,7 +480,8 @@ async function compensateEndedSession({ db, token, session, fresh }) {
  * @param {any} params.session 会话对象（status 必为 active，且 now < until_ts）。
  * @param {number} params.now 当前 unix 秒。
  * @param {number} params.dayEndTs 本地当日 23:59:59 的 unix 秒。
- * @returns {Promise<{status: string, toast: string}>} status: extended | capped | ended | failed。
+ * @returns {Promise<{status: string, toast: string, untilTs?: number}>} status: extended | capped | ended | failed；
+ *   untilTs 是本次点击后**真实生效**的直到时刻（供病历卡片同步显示时间）。
  */
 async function applyDose({ db, token, session, now, dayEndTs }) {
   const oldUntil = session.until_ts;
@@ -367,7 +490,7 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
   // 已顶到当日上限（或被截/抬升后不再更晚）：名单照记（用户确实参加了会诊），
   // 但时长不变、不发多余的 API 调用。
   if (target <= oldUntil) {
-    return { status: 'capped', toast: '已达当日上限，时长不变' };
+    return { status: 'capped', toast: '已达当日上限，时长不变', untilTs: oldUntil };
   }
 
   if (!(await tryRestrictMember(token, session.chat_id, session.user_id, target))) {
@@ -379,6 +502,8 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
     expectedUntilTs: oldUntil,
     newUntilTs: target,
   });
+  /** 本次点击最终落地的直到时刻（重试分支会改成 retryTarget）。 */
+  let finalUntil = target;
 
   if (!applied) {
     // CAS 落空 = 并发玩家抢先改了 until_ts / 结束了会话：重读后再决定重试还是补偿。
@@ -386,7 +511,7 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
     if (fresh === null || fresh.status !== 'active') {
       await compensateEndedSession({ db, token, session, fresh });
       const endedToast = fresh !== null && fresh.status === 'discharged' ? '患者已出院' : '本次会诊已结束';
-      return { status: 'ended', toast: endedToast };
+      return { status: 'ended', toast: endedToast, untilTs: resolveEndedUntil(fresh) };
     }
 
     // 先把 Telegram 侧拉回 DB 的 fresh 值（清掉本次“没赢得 CAS”的脏写），再基于 fresh 重试。
@@ -401,10 +526,11 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
           expectedUntilTs: fresh.until_ts,
           newUntilTs: retryTarget,
         });
+        if (applied) finalUntil = retryTarget;
       }
     } else {
       // 重读后发现已经到当日上限：本次点击不再加时（名单照记）。
-      return { status: 'capped', toast: '已达当日上限，时长不变' };
+      return { status: 'capped', toast: '已达当日上限，时长不变', untilTs: fresh.until_ts };
     }
 
     if (!applied) {
@@ -423,8 +549,8 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
     }
   }
 
-  console.log(`[interaction] dose session=${session.session_id} until=${oldUntil}->${target} left=${target - now}s`);
-  return { status: 'extended', toast: '已加大药量 1 分钟' };
+  console.log(`[interaction] dose session=${session.session_id} until=${oldUntil}->${finalUntil} left=${finalUntil - now}s`);
+  return { status: 'extended', toast: '已加大药量 1 分钟', untilTs: finalUntil };
 }
 
 /**
@@ -457,7 +583,8 @@ async function isPatientStillRestricted(token, chatId, userId) {
  * @param {string} params.token Bot Token。
  * @param {any} params.session 会话对象（status 必为 active，且 now < until_ts）。
  * @param {number} params.now 当前 unix 秒。
- * @returns {Promise<{status: string, toast: string}>} status: lifted | reduced | failed。
+ * @returns {Promise<{status: string, toast: string, untilTs?: number}>} status: lifted | reduced | failed；
+ *   untilTs 是本次点击后**真实生效**的直到时刻（立即解禁时为解禁时刻 now）。
  */
 async function applyDischarge({ db, token, session, now }) {
   const oldUntil = session.until_ts;
@@ -473,7 +600,7 @@ async function applyDischarge({ db, token, session, now }) {
     const applied = await markSessionDischarged(db, { sessionId: session.session_id, untilTs: now, now });
     if (!applied) console.warn(`[interaction] discharge transition missed (session=${session.session_id})`);
     console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${now} lifted=true`);
-    return { status: 'lifted', toast: '患者已出院，恢复发言' };
+    return { status: 'lifted', toast: '患者已出院，恢复发言', untilTs: now };
   }
 
   if (!(await tryRestrictMember(token, session.chat_id, session.user_id, reduced))) {
@@ -485,13 +612,16 @@ async function applyDischarge({ db, token, session, now }) {
     expectedUntilTs: oldUntil,
     newUntilTs: reduced,
   });
+  /** 本次点击最终落地的直到时刻（重试分支会改成 retryReduced）。 */
+  let finalUntil = reduced;
+
   if (!applied) {
     // CAS 落空 = 并发玩家抢先改了 until_ts / 结束了会话。
     const fresh = await getMuteSession(db, session.session_id);
     if (fresh === null || fresh.status !== 'active') {
       await compensateEndedSession({ db, token, session, fresh });
       const endedToast = fresh !== null && fresh.status === 'discharged' ? '患者已出院' : '本次会诊已结束';
-      return { status: 'lifted', toast: endedToast };
+      return { status: 'lifted', toast: endedToast, untilTs: resolveEndedUntil(fresh) };
     }
 
     // 先把 Telegram 侧拉回 DB 的 fresh 值（清掉本次“没赢得 CAS”的脏写），再基于 fresh 重试。
@@ -506,10 +636,11 @@ async function applyDischarge({ db, token, session, now }) {
           expectedUntilTs: fresh.until_ts,
           newUntilTs: retryReduced,
         });
+        if (applied) finalUntil = retryReduced;
       }
     } else if (await tryUnmuteMember(token, session.chat_id, session.user_id)) {
       await markSessionDischarged(db, { sessionId: session.session_id, untilTs: now, now });
-      return { status: 'lifted', toast: '患者已出院，恢复发言' };
+      return { status: 'lifted', toast: '患者已出院，恢复发言', untilTs: now };
     }
 
     if (!applied) {
@@ -525,8 +656,8 @@ async function applyDischarge({ db, token, session, now }) {
     }
   }
 
-  console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${reduced} lifted=false`);
-  return { status: 'reduced', toast: '已减少 1 分钟住院时间' };
+  console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${finalUntil} lifted=false`);
+  return { status: 'reduced', toast: '已减少 1 分钟住院时间', untilTs: finalUntil };
 }
 
 /**
@@ -540,9 +671,10 @@ async function applyDischarge({ db, token, session, now }) {
  * @param {number} params.chatId 群 ID。
  * @param {number} params.userId 患者 id。
  * @param {number} params.now 当前 unix 秒。
+ * @param {string} [params.tzName] 渲染时刻用的 IANA 时区（缺省 Asia/Shanghai，兼容旧调用）。
  * @returns {Promise<number>} 实际关闭的会话条数。
  */
-export async function closeStaleSessions({ db, token, chatId, userId, now }) {
+export async function closeStaleSessions({ db, token, chatId, userId, now, tzName = FALLBACK_TZ_NAME }) {
   let sessions = [];
   try {
     sessions = await listActiveMuteSessions(db, chatId, userId);
@@ -556,7 +688,7 @@ export async function closeStaleSessions({ db, token, chatId, userId, now }) {
     try {
       // 先落状态再编辑：编辑失败也不能让旧病历永远 active（否则每次违规都要重试一遍）。
       await closeMuteSession(db, { sessionId: session.session_id, status: 'closed', now });
-      await refreshDischargedNotice({ db, token, session });
+      await refreshDischargedNotice({ db, token, session, untilTs: session.until_ts, tzName });
       closed += 1;
     } catch (err) {
       console.warn(`[interaction] close stale session failed (session=${session.session_id}): ${describeError(err)}`);
@@ -639,7 +771,7 @@ export async function handleCallbackQuery(update, env, cfg) {
 
     // 已出院 / 已关闭：兜底撤按钮（按钮理论上已撤，可能因客户端缓存或竞态仍触发）。
     if (session.status !== 'active') {
-      await refreshDischargedNotice({ db, token: cfg.botToken, session });
+      await refreshDischargedNotice({ db, token: cfg.botToken, session, tzName: cfg.tzName });
       await answer('本次会诊已结束');
       return;
     }
@@ -647,14 +779,14 @@ export async function handleCallbackQuery(update, env, cfg) {
     // 患者其实已经到期（或已被管理员提前解禁）：不再加减时间，直接按“已出院”收尾。
     if (now >= session.until_ts) {
       await markSessionDischarged(db, { sessionId: session.session_id, untilTs: session.until_ts, now });
-      await refreshDischargedNotice({ db, token: cfg.botToken, session });
+      await refreshDischargedNotice({ db, token: cfg.botToken, session, tzName: cfg.tzName });
       await answer('患者已出院');
       return;
     }
     if (!(await isPatientStillRestricted(cfg.botToken, session.chat_id, session.user_id))) {
       console.log(`[interaction] session=${session.session_id} patient no longer restricted, treat as discharged`);
       await markSessionDischarged(db, { sessionId: session.session_id, untilTs: session.until_ts, now });
-      await refreshDischargedNotice({ db, token: cfg.botToken, session });
+      await refreshDischargedNotice({ db, token: cfg.botToken, session, tzName: cfg.tzName });
       await answer('患者已出院');
       return;
     }
@@ -693,7 +825,15 @@ export async function handleCallbackQuery(update, env, cfg) {
         await answer(outcome.toast);
         return;
       }
-      await refreshNotice({ db, token: cfg.botToken, session, discharged: outcome.status === 'ended' });
+      await refreshNotice({
+        db,
+        token: cfg.botToken,
+        session,
+        discharged: outcome.status === 'ended',
+        // 病历卡片的「疗程」行要按本次真实结果同步时间（拿不到就退回会话里的原值）。
+        untilTs: refreshUntil(outcome, session),
+        tzName: cfg.tzName,
+      });
       await answer(outcome.toast);
       return;
     }
@@ -705,7 +845,14 @@ export async function handleCallbackQuery(update, env, cfg) {
       return;
     }
     // 真的出院（已解禁）才撤按钮 + 打“患者已出院”；只是减了 1 分钟则保留按钮继续会诊。
-    await refreshNotice({ db, token: cfg.botToken, session, discharged: outcome.status === 'lifted' });
+    await refreshNotice({
+      db,
+      token: cfg.botToken,
+      session,
+      discharged: outcome.status === 'lifted',
+      untilTs: refreshUntil(outcome, session),
+      tzName: cfg.tzName,
+    });
     await answer(outcome.toast);
   } catch (err) {
     console.error('[interaction] handleCallbackQuery failed', err instanceof Error ? err.stack : String(err));
