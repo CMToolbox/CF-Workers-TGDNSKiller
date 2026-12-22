@@ -64,8 +64,8 @@ const DISCHARGE_STEP_SECONDS = 60;
 const MIN_SAFE_SECONDS = 30;
 
 /** 按钮文案。 */
-const DOSE_BUTTON_TEXT = '💉 加大药量';
-const DISCHARGE_BUTTON_TEXT = '🏠 申请出院';
+const DOSE_BUTTON_TEXT = '💉 加大药量（+1分钟）';
+const DISCHARGE_BUTTON_TEXT = '🏠 申请出院（-1分钟）';
 
 /** 撤按钮用：机器人 API 里 `{inline_keyboard: []}` 表示清空 inline keyboard。 */
 const EMPTY_KEYBOARD = { inline_keyboard: [] };
