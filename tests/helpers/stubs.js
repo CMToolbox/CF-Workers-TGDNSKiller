@@ -213,6 +213,13 @@ export function createFakeDb() {
       });
       return { success: true, meta: { changes: 1 } };
     }
+    if (sql.startsWith('UPDATE mute_actions SET until_ts_after = ?')) {
+      const key = `${Number(args[1])}|${Number(args[2])}`;
+      const row = muteActions.get(key);
+      if (row === undefined || row.action !== String(args[3])) return { success: true, meta: { changes: 0 } };
+      row.until_ts_after = Number(args[0]);
+      return { success: true, meta: { changes: 1 } };
+    }
     if (sql.startsWith('DELETE FROM mute_actions')) {
       const key = `${Number(args[0])}|${Number(args[1])}`;
       const row = muteActions.get(key);

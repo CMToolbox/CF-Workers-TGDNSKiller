@@ -16,6 +16,7 @@ import {
   parseCallbackData,
   rejectToast,
   renderSessionText,
+  resolveActionRank,
 } from '../src/interaction.js';
 
 test('parseCallbackData：把 mz:d / mz:r 解析成动作 + sessionId', () => {
@@ -56,6 +57,16 @@ test('buildNoticeKeyboard：两个按钮，callback_data 形如 mz:d:<id> / mz:r
   assert.match(row[1].text, /申请出院/, '第二个按钮是申请出院');
   for (const button of row) {
     assert.ok(Buffer.byteLength(button.callback_data, 'utf8') <= 64, 'callback_data 不得超过 64 字节');
+  }
+});
+
+test('buildNoticeKeyboard：按钮文案只写动作名，不再显示加减分钟数', () => {
+  const row = buildNoticeKeyboard(7).inline_keyboard[0];
+  assert.equal(row[0].text, '💉 加大药量', '加大药量按钮文案');
+  assert.equal(row[1].text, '🏠 申请出院', '申请出院按钮文案');
+  for (const button of row) {
+    assert.ok(!button.text.includes('分钟'), `按钮不得再显示分钟提示：${button.text}`);
+    assert.ok(!/[+-]\d/.test(button.text), `按钮不得再显示 +N / -N：${button.text}`);
   }
 });
 
@@ -136,6 +147,36 @@ test('rejectToast：重复与互斥点击给出不同措辞', () => {
   assert.equal(rejectToast('', ACTION_DOSE), '您已参与过本次会诊', '查不到旧记录也按已参与处理');
 });
 
+test('resolveActionRank：两类动作各自独立编号，序号按参与顺序 1-based 递增', () => {
+  const actions = [
+    { user_id: 1, action: ACTION_DOSE },
+    { user_id: 2, action: ACTION_DISCHARGE },
+    { user_id: 3, action: ACTION_DOSE },
+    { user_id: 4, action: ACTION_DISCHARGE },
+    { user_id: 5, action: ACTION_DOSE },
+  ];
+  // 加大药量：1 → 1、3 → 2、5 → 3；申请出院：2 → 1、4 → 2（不与加药共用序号）。
+  assert.deepEqual(resolveActionRank(actions, 1, ACTION_DOSE), { rank: 1, total: 3 });
+  assert.deepEqual(resolveActionRank(actions, 3, ACTION_DOSE), { rank: 2, total: 3 });
+  assert.deepEqual(resolveActionRank(actions, 5, ACTION_DOSE), { rank: 3, total: 3 });
+  assert.deepEqual(resolveActionRank(actions, 2, ACTION_DISCHARGE), { rank: 1, total: 2 });
+  assert.deepEqual(resolveActionRank(actions, 4, ACTION_DISCHARGE), { rank: 2, total: 2 });
+});
+
+test('resolveActionRank：动作不匹配 / 找不到人 / 畸形输入都只返回 rank=0（不会崩）', () => {
+  const actions = [{ user_id: 1, action: ACTION_DOSE }, null, { user_id: 2, action: 'weird' }];
+  // 用户 1 只在 dose 里，用 discharge 去查就定位不到。
+  assert.deepEqual(resolveActionRank(actions, 1, ACTION_DISCHARGE), { rank: 0, total: 0 });
+  // 用户 2 的动作是未知值，不参与任何一个动作的计数。
+  assert.deepEqual(resolveActionRank(actions, 2, ACTION_DOSE), { rank: 0, total: 1 });
+  // 列表里根本没有的人。
+  assert.deepEqual(resolveActionRank(actions, 999, ACTION_DOSE), { rank: 0, total: 1 });
+  // 非数组 / 空数组。
+  for (const bad of [undefined, null, 'x', 42, {}]) {
+    assert.deepEqual(resolveActionRank(bad, 1, ACTION_DOSE), { rank: 0, total: 0 });
+  }
+});
+
 // ------------------------------------------------ 疗程算式（默认模板卡片）
 
 /** 默认模板渲染出来的病历卡：疗程行 = 5分钟 / 12:06。 */
@@ -180,7 +221,7 @@ test('疗程算式：无点击时一个字都不改（即使传了 untilTs 也�
   );
 });
 
-test('疗程算式：加大药量累加 +1 / +2，括号时间跟着 untilTs 走', () => {
+test('疗程算式：加大药量按序号递增（第 1 人 +1、第 2 人 +2 → 累计 +3），括号时间跟着 untilTs 走', () => {
   const one = renderSessionText({
     baseText: CARD,
     actions: [participant(1, ACTION_DOSE)],
@@ -193,13 +234,21 @@ test('疗程算式：加大药量累加 +1 / +2，括号时间跟着 untilTs 走
   const two = renderSessionText({
     baseText: CARD,
     actions: [participant(1, ACTION_DOSE), participant(2, ACTION_DOSE)],
-    untilTs: UNTIL_1206 + 120,
+    untilTs: UNTIL_1206 + 180,
     tzName: 'Asia/Shanghai',
   });
-  assert.ok(two.startsWith(card('5+2', '12:08')), `实际：${two}`);
+  assert.ok(two.startsWith(card('5+3', '12:09')), `两人 +1 +2 → 累计 +3，实际：${two}`);
+
+  const three = renderSessionText({
+    baseText: CARD,
+    actions: [participant(1, ACTION_DOSE), participant(2, ACTION_DOSE), participant(3, ACTION_DOSE)],
+    untilTs: UNTIL_1206 + 360,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(three.startsWith(card('5+6', '12:12')), `三人 +1 +2 +3 → 累计 +6，实际：${three}`);
 });
 
-test('疗程算式：申请出院对称显示 -1 / -2', () => {
+test('疗程算式：申请出院同样按序号递增（-1 / 累计 -3），与加大药量各自独立计数', () => {
   const one = renderSessionText({
     baseText: CARD,
     actions: [participant(1, ACTION_DISCHARGE)],
@@ -211,10 +260,23 @@ test('疗程算式：申请出院对称显示 -1 / -2', () => {
   const two = renderSessionText({
     baseText: CARD,
     actions: [participant(1, ACTION_DISCHARGE), participant(2, ACTION_DISCHARGE)],
+    untilTs: UNTIL_1206 - 180,
+    tzName: 'Asia/Shanghai',
+  });
+  assert.ok(two.startsWith(card('5-3', '12:03')), `两人 -1 -2 → 累计 -3，实际：${two}`);
+
+  // 两类动作各自独立编号：加药 1 人（第 1 个）+1、出院 2 人（第 1、2 个）-3 → 净 -2。
+  const mixed = renderSessionText({
+    baseText: CARD,
+    actions: [
+      participant(1, ACTION_DOSE),
+      participant(2, ACTION_DISCHARGE),
+      participant(3, ACTION_DISCHARGE),
+    ],
     untilTs: UNTIL_1206 - 120,
     tzName: 'Asia/Shanghai',
   });
-  assert.ok(two.startsWith(card('5-2', '12:04')), `实际：${two}`);
+  assert.ok(mixed.startsWith(card('5-2', '12:04')), `净额 = +1 -3 = -2，实际：${mixed}`);
 });
 
 test('疗程算式：一加一减净 0 时回落到 5分钟（时间仍同步到当前 until）', () => {

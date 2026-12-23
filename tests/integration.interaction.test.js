@@ -180,6 +180,11 @@ test('按钮：仅“已禁言患者”的病历挂两个按钮，管理员通�
   );
   assert.match(rows[0][0].text, /加大药量/);
   assert.match(rows[0][1].text, /申请出院/);
+  assert.deepEqual(
+    rows[0].map((button) => button.text),
+    ['💉 加大药量', '🏠 申请出院'],
+    '按钮文案只写动作名（不再显示加减分钟数）',
+  );
   assert.deepEqual(ctx.db.__unsupported, []);
 
   // 管理员/群主：通知照发，但不挂按钮、不建会话。
@@ -190,7 +195,49 @@ test('按钮：仅“已禁言患者”的病历挂两个按钮，管理员通�
 });
 
 /**
- * 把病历卡里「疗程」行改写成期望的算式（其余行原样保留）。
+ * 包一层 D1，在匹配的 SQL 即将 `run()` 之前插入一笔“并发提交”（只注入一次）。
+ * @param {any} db 假 D1。
+ * @param {Object} hook 钩子。
+ * @param {(sql: string) => boolean} hook.match 命中判断。
+ * @param {() => void} hook.before 抢先改动。
+ * @returns {any} 包装后的 D1，附 `__fired()`。
+ */
+function raceDb(db, { match, before }) {
+  let fired = 0;
+  return {
+    ...db,
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      return {
+        bind(...args) {
+          const bound = statement.bind(...args);
+          return {
+            first: () => bound.first(),
+            all: () => bound.all(),
+            run: async () => {
+              if (fired === 0 && match(String(sql))) {
+                fired += 1;
+                before();
+              }
+              return bound.run();
+            },
+          };
+        },
+        first: () => statement.first(),
+        all: () => statement.all(),
+        run: () => statement.run(),
+      };
+    },
+    /** 钩子被触发的次数（确认并发确实被注入）。 */
+    __fired: () => fired,
+  };
+}
+
+/** CAS 更新语句的识别特征。 */
+const isCasSql = (sql) => sql.includes('UPDATE mute_sessions SET until_ts = ? WHERE session_id = ? AND status');
+
+/**
+ * 病历卡里「疗程」行改写成期望的算式（其余行原样保留）。
  *
  * 病历卡片每次刷新都会按净点击次数重算这一行，所以断言不能直接拿 base_text 比，
  * 而要用这个 helper 构造期望正文，顺带把「换行/其余行没被破坏」也钉住。
@@ -379,13 +426,13 @@ test('名单：不同用户可分别点两种按钮，按点击顺序累积、�
   const edited = ctx.stub.last('editMessageText');
   assert.equal(
     edited.text,
-    // 净点击 +1（两次加药 - 一次申请出院）→ 5+1分钟，until = NOW+360 → 10:06。
-    `${dosageCard(session.base_text, '5+1', '10:06')}` +
+    // 按序号递增：加药第 1 人 +1、第 2 人 +2（累计 +3）；出院第 1 人 -1 → 净 +2 → 5+2分钟，until = NOW+420 → 10:07。
+    `${dosageCard(session.base_text, '5+2', '10:07')}` +
       `\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}、${userMention(CAROL.id, 'Carol')}` +
       `\n🏠 <b>患者家属</b>: ${userMention(DAVE.id, 'Dave')}`,
     '两行互不排斥，各自按点击顺序；疗程行只显示净增量',
   );
-  assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 360, '+60 +60 -60 = +60');
+  assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 420, '+60 +120 -60 = +120');
   assert.deepEqual(edited.reply_markup, buildNoticeKeyboard(session.session_id));
   assert.equal(ctx.db.__muteActions.size, 3);
 });
@@ -593,7 +640,7 @@ test('同一回调 update 重投：幂等（时长只加一次，但仍会回一
 
 // ------------------------------------------------ 8. 疗程算式（5+1分钟 / 5-1分钟）
 
-test('疗程算式：首次仍是 5分钟，加大药量累加成 5+1 / 5+2，申请出院回落成 5+1', async (t) => {
+test('疗程算式：首次仍是 5分钟，加大药量按序号 +1 / +2 / +3（累计 +6），申请出院 -1（累计 -1）', async (t) => {
   const ctx = setup(t);
   await deliver(ctx, hit(1));
   const session = lastSession(ctx.db);
@@ -607,23 +654,24 @@ test('疗程算式：首次仍是 5分钟，加大药量累加成 5+1 / 5+2，�
   assert.match(
     ctx.stub.last('editMessageText').text,
     /⏱ <b>疗程<\/b>: 5\+1分钟（10:06 自动出院）/,
-    '加药一次：5+1分钟，括号时间同步到 10:06',
+    '第 1 个加药：+1 分钟 → 累计 +1，括号时间同步到 10:06',
   );
 
   await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: CAROL }));
   assert.match(
     ctx.stub.last('editMessageText').text,
-    /⏱ <b>疗程<\/b>: 5\+2分钟（10:07 自动出院）/,
-    '再加药一次：5+2分钟',
+    /⏱ <b>疗程<\/b>: 5\+3分钟（10:08 自动出院）/,
+    '第 2 个加药：+2 分钟 → 累计 +3（直到 10:08）',
   );
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 480, '+60 +120 = +180');
 
   await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: DAVE }));
   assert.match(
     ctx.stub.last('editMessageText').text,
-    /⏱ <b>疗程<\/b>: 5\+1分钟（10:06 自动出院）/,
-    '有人申请出院：净 +1 → 5+1分钟',
+    /⏱ <b>疗程<\/b>: 5\+2分钟（10:07 自动出院）/,
+    '第 1 个申请出院：-1 分钟 → 净 +2',
   );
-  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 360, '+60 +60 -60 = +60');
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 420, '+60 +120 -60 = +120');
   assert.equal(session.base_text.includes('5+'), false, 'base_text 保持原始模板，不被回写');
 });
 
@@ -651,19 +699,19 @@ test('疗程算式：出院后仍保留算式并带“患者已出院”，时�
 
   await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: VISITOR_USER }));
   await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: CAROL }));
-  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 420, '前置条件：两次加药 = +120');
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 480, '前置条件：+60 +120 = +180');
 
-  // 走到 10:06:20（until 只剩 40 秒）：再减 60 秒落进 30 秒安全线 → 立即解禁。
-  t.mock.timers.setTime((NOW + 380) * 1000);
+  // 走到 10:07:20（until 只剩 40 秒）：第 1 个申请出院减 60 秒落进 30 秒安全线 → 立即解禁。
+  t.mock.timers.setTime((NOW + 440) * 1000);
   await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: DAVE }));
 
   const edited = ctx.stub.last('editMessageText');
   assert.equal(
     edited.text,
-    `${dosageCard(session.base_text, '5+1', '10:06')}` +
+    `${dosageCard(session.base_text, '5+2', '10:07')}` +
       `\n🩺 <b>专家会诊</b>: ${userMention(VISITOR_USER.id, 'Bob Li')}、${userMention(CAROL.id, 'Carol')}` +
       `\n🏠 <b>患者家属</b>: ${userMention(DAVE.id, 'Dave')}${DISCHARGED_SUFFIX}`,
-    '出院后算式仍保留（净 +1 → 5+1分钟），时间取解禁时刻',
+    '出院后算式仍保留（净 +3 -1 = +2 → 5+2分钟），时间取解禁时刻',
   );
   assert.deepEqual(edited.reply_markup, { inline_keyboard: [] }, '出院必须撤掉键盘');
   assert.equal(ctx.db.__muteSessions.get(session.session_id).status, 'discharged');
@@ -685,4 +733,154 @@ test('疗程算式：自定义模板没有“疗程”行时，改写被跳过�
     '模板里没有“疗程”行 → 只追加名单行，不凭空插入时间',
   );
   assert.ok(!edited.text.includes('自动出院'), '自定义模板不得被塞进默认模板的文案');
+});
+
+// ------------------------------------------------ 9. 按参与序号递增（第 k 个人加减 k 分钟）
+
+/** 第五个群成员（序号递增需要足够多的不同参与者，每人只能参与一次）。 */
+const ERIN = { id: 100000005, is_bot: false, first_name: 'Erin' };
+/** 第六个群成员。 */
+const FRANK = { id: 100000006, is_bot: false, first_name: 'Frank' };
+
+test('序号递增：加大药量第 1/2/3 人分别 +1/+2/+3 分钟，申请出院独立计数 -1/-2', async (t) => {
+  const ctx = setup(t);
+  await deliver(ctx, hit(1)); // until = NOW+300 → 10:05
+  const session = lastSession(ctx.db);
+
+  const doseScript = [
+    { who: VISITOR_USER, toast: '已加大药量 1 分钟', until: NOW + 360 },
+    { who: CAROL, toast: '已加大药量 2 分钟', until: NOW + 480 },
+    { who: DAVE, toast: '已加大药量 3 分钟', until: NOW + 660 },
+  ];
+  for (const step of doseScript) {
+    await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: step.who }));
+    assert.equal(
+      ctx.stub.last('answerCallbackQuery').text,
+      step.toast,
+      'toast 要回显本次真实加了几分钟',
+    );
+    assert.equal(
+      ctx.db.__muteSessions.get(session.session_id).until_ts,
+      step.until,
+      '直到时刻按参与序号递增加时',
+    );
+  }
+  // 三个加药人累计 1+2+3 = +6 分钟 → 5+6分钟；until = NOW+660 → 10:11。
+  assert.match(ctx.stub.last('editMessageText').text, /⏱ <b>疗程<\/b>: 5\+6分钟（10:11 自动出院）/);
+
+  // 申请出院从自己的第 1 个人开始算：-1 / -2（不与加大药量共用序号）。
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: ERIN }));
+  assert.equal(ctx.stub.last('answerCallbackQuery').text, '已减少 1 分钟住院时间');
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 600);
+
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: FRANK }));
+  assert.equal(ctx.stub.last('answerCallbackQuery').text, '已减少 2 分钟住院时间');
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 480);
+  // 净额 = +6 - (1+2) = +3 → 5+3分钟（until = NOW+480 → 10:08）。
+  assert.match(ctx.stub.last('editMessageText').text, /⏱ <b>疗程<\/b>: 5\+3分钟（10:08 自动出院）/);
+  assert.deepEqual(ctx.stub.last('editMessageText').reply_markup, buildNoticeKeyboard(session.session_id));
+
+  // until_ts_after 快照要在动作落地后回填成真实值（不能停在插入时的占位 0）。
+  const snapshot = (userId) => ctx.db.__muteActions.get(`${session.session_id}|${userId}`).until_ts_after;
+  assert.equal(snapshot(VISITOR_USER.id), NOW + 360);
+  assert.equal(snapshot(CAROL.id), NOW + 480);
+  assert.equal(snapshot(DAVE.id), NOW + 660);
+  assert.equal(snapshot(ERIN.id), NOW + 600);
+  assert.equal(snapshot(FRANK.id), NOW + 480);
+  assert.deepEqual(ctx.db.__unsupported, []);
+});
+
+test('序号递增：申请出院的第 1 人减 1 分钟减不够时立即解禁，第 2 人才能减 2 分钟', async (t) => {
+  // until = NOW+90：第 1 个人减 60 秒后落进 30 秒安全线 → 立即解禁（第 2 个人随后只能走“已结束”兜底）。
+  const ctx = setup(t, { now: NOW });
+  const db = ctx.db;
+  db.__muteSessions.set(7, {
+    session_id: 7,
+    chat_id: GROUP_CHAT_ID,
+    user_id: TARGET_USER.id,
+    notice_chat_id: GROUP_CHAT_ID,
+    notice_message_id: 42,
+    base_text:
+      '👤 <b>患者</b>: Alice(<code>1</code>)\n📋 <b>确诊</b>: 急性 <b>DNS泄露</b> 综合征\n' +
+      '💊 <b>医嘱</b>: 禁言1个疗程\n⏱ <b>疗程</b>: 5分钟（10:01 自动出院）',
+    until_ts: NOW + 90,
+    status: 'active',
+    created_at: NOW,
+    closed_at: 0,
+  });
+
+  await deliver(ctx, click(7, 'discharge', { messageId: 42, from: VISITOR_USER }));
+  assert.match(ctx.stub.last('answerCallbackQuery').text, /患者已出院/);
+  assert.equal(ctx.db.__muteSessions.get(7).status, 'discharged');
+  assert.equal(ctx.db.__muteSessions.get(7).until_ts, NOW, '立即解禁：until_ts 落到解禁时刻');
+  // 解禁那一次的 until_ts_after 快照回填成“解禁时刻”（即本次点击后真实生效的 until）。
+  assert.equal(ctx.db.__muteActions.get('7|' + VISITOR_USER.id).until_ts_after, NOW);
+  assert.match(String(ctx.stub.last('editMessageText').text), /⏱ <b>疗程<\/b>: 5-1分钟（10:00 自动出院）/);
+  assert.deepEqual(ctx.stub.last('editMessageText').reply_markup, { inline_keyboard: [] });
+
+  // 第 2 个人再点：会话已 discharged，只走兜底，不得再减时。
+  const restrictsBefore = ctx.stub.count('restrictChatMember');
+  await deliver(ctx, click(7, 'discharge', { messageId: 42, from: CAROL }));
+  assert.equal(ctx.stub.count('restrictChatMember'), restrictsBefore, '已出院不得再改禁言');
+  assert.match(ctx.stub.last('answerCallbackQuery').text, /本次会诊已结束/);
+  assert.equal(ctx.db.__muteActions.size, 1, '兜底分支不记参与');
+});
+
+test('并发重试：CAS 落空后沿用本次用户的步长（第 2 个加药人 +120 秒，不重新算序号）', async (t) => {
+  const ctx = setup(t);
+  await deliver(ctx, hit(1)); // until = NOW+300
+  const session = lastSession(ctx.db);
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: VISITOR_USER }));
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 360, '前置条件：第 1 人 +60');
+
+  // 第 2 个加药的人（步长 120 秒）撞上并发：CAS 前库里 until 已被别人推到 420。
+  const raced = raceDb(ctx.db, {
+    match: isCasSql,
+    before: () => {
+      ctx.db.__muteSessions.get(session.session_id).until_ts = NOW + 420;
+    },
+  });
+  ctx.env.DB = raced;
+
+  await deliver(ctx, click(session.session_id, 'dose', { messageId: session.notice_message_id, from: CAROL }));
+
+  assert.equal(raced.__fired(), 1, '前置条件：并发必须真的注入到 CAS 那一刻');
+  assert.equal(lastSession(ctx.db).until_ts, NOW + 540, '重试 = fresh(420) + 本次步长(120)');
+  assert.equal(ctx.stub.last('answerCallbackQuery').text, '已加大药量 2 分钟', 'toast 仍是本次的 2 分钟');
+  assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 540, 'Telegram 侧与库里一致');
+  assert.equal(
+    ctx.db.__muteActions.get(`${session.session_id}|${CAROL.id}`).until_ts_after,
+    NOW + 540,
+    '快照回填成重试后真正落地的 until',
+  );
+});
+
+test('并发重试：申请出院第 2 个人减 120 秒，CAS 落空后仍减 120 秒（不重复也不缩水）', async (t) => {
+  const ctx = setup(t);
+  await deliver(ctx, hit(1));
+  const session = lastSession(ctx.db);
+
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: VISITOR_USER }));
+  assert.equal(ctx.db.__muteSessions.get(session.session_id).until_ts, NOW + 240, '前置条件：第 1 人 -60');
+
+  const raced = raceDb(ctx.db, {
+    match: isCasSql,
+    before: () => {
+      ctx.db.__muteSessions.get(session.session_id).until_ts = NOW + 180;
+    },
+  });
+  ctx.env.DB = raced;
+
+  await deliver(ctx, click(session.session_id, 'discharge', { messageId: session.notice_message_id, from: CAROL }));
+
+  assert.equal(raced.__fired(), 1, '前置条件：并发必须真的注入到 CAS 那一刻');
+  assert.equal(lastSession(ctx.db).until_ts, NOW + 60, '重试 = fresh(180) - 本次步长(120)');
+  assert.equal(ctx.stub.last('answerCallbackQuery').text, '已减少 2 分钟住院时间');
+  assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 60, 'Telegram 侧与库里一致');
+  assert.equal(
+    ctx.db.__muteActions.get(`${session.session_id}|${CAROL.id}`).until_ts_after,
+    NOW + 60,
+    '快照回填成重试后真正落地的 until',
+  );
 });

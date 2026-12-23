@@ -7,14 +7,18 @@
  * 2) **没有生效就不记账** —— Telegram restrict 失败时把刚插入的参与记录删掉并给错误 toast；
  * 3) **回调处理绝不向上抛** —— webhook 必须恒 200（与 moderation.handleUpdate 的约定一致）。
  *
- * 时长口径：加大药量 = `min(旧 until + 60, 本地当日 23:59:59)`，且任何下发出去的
- * until_date 都必须距当前 >= 30 秒（Telegram 把 <30 秒的当成**永久禁言**，见 nextDoseUntil）；
- * 申请出院 = `旧 until - 60`，减到不足以安全设置（<= now+30s）就立即解禁。
+ * 时长口径（「加大药量」与「申请出院」**各自独立**按参与先后递增）：
+ * 第 1 个点「加大药量」的人 +1 分钟、第 2 个 +2 分钟……第 k 个 +k 分钟，即
+ * `min(旧 until + k*60, 本地当日 23:59:59)`，且任何下发出去的 until_date 都必须距当前 >= 30 秒
+ * （Telegram 把 <30 秒的当成**永久禁言**，见 nextDoseUntil）；
+ * 「申请出院」同理但独立计数：第 k 个 -k 分钟，减到不足以安全设置（<= now+30s）就立即解禁。
  * 注意解禁路径**不能**套用 resolveUntilTs 的 now+60 抬升逻辑，否则点“申请出院”反而延长时间。
  *
  * 卡片上的「疗程」行（`⏱ <b>疗程</b>: 5分钟（10:05 自动出院）`）在每次刷新时按
- * **净点击次数**重算成算式（`5+1分钟` / `5-2分钟`，净 0 回落到 `5分钟`），括号里的时刻
- * 同步成当前真实的 until。base_text 永远保持原始模板，不回写，所以多次刷新不会叠加漂移；
+ * **累计增量的净额**重算成算式（`5+1分钟` / `5-3分钟`，净 0 回落到 `5分钟`）：
+ * 加大药量有 d 人参与 → 累计加时 1+2+…+d = d(d+1)/2 分钟；申请出院有 r 人参与 →
+ * 累计减时 r(r+1)/2 分钟；两者之差即算式里的净额。括号里的时刻同步成当前真实的 until。
+ * base_text 永远保持原始模板，不回写，所以多次刷新不会叠加漂移；
  * 运维自定义模板匹配不到该行时只跳过替换，绝不改动原文。
  *
  * ── 并发不变量（DB 是唯一事实源）──────────────────────────────────────────────
@@ -24,7 +28,8 @@
  * DB 的真实状态，绝不允许出现“DB 说已出院/已结束 + 卡片已撤按钮，Telegram 侧却仍禁言着”
  * 这种线上无法自愈的终态。CAS 落空后的处理是统一的“先对齐、再决定”：
  *   - 重读 fresh 仍 active → 先 `syncTelegramToUntil` 把 Telegram 拉回 fresh.until_ts（清脏写），
- *     再用 fresh 重算目标重试一次（dose 重算 +60，discharge 重算 -60，都带 30 秒安全守卫）；
+ *     再用 fresh 重算目标重试一次（dose 重算 `fresh + 本次步长`，discharge 重算 `fresh - 本次步长`，
+ *     都带 30 秒安全守卫）；本次步长在插入参与记录时就由序号定死，重试绝不重新算序号；
  *   - fresh 已 discharged → 对方已经把患者放出来了，本次禁言是多余的 → 解禁（幂等）补偿；
  *   - fresh 已 closed（被新病历顶掉）→ 以新 active 会话的 until_ts 为准重下一次，避免把
  *     新病历更长的禁言改短；
@@ -33,9 +38,9 @@
  *   - 立即解禁路径同理：只有 `markSessionDischarged`（CAS active→discharged）拿到行才算成功，
  *     没拿到说明别人已经处理过，本次解禁是幂等的、无需补偿。
  *
- * 并发交错下的终态（两人同时点同一张病历）：
- *   dose + dose     → 赢家写 T+60，输家 CAS 落空后对齐并重试 → T+120，两边都记名单；
- *   discharge + -60 → 赢家写 T-60，输家重试 → T-120（仍 > now+30 就继续禁言，否则解禁）；
+ * 并发交错下的终态（两人同时点同一张病历，步长记作 s1/s2 = 各自序号 * 60）：
+ *   dose + dose     → 赢家写 T+s1，输家 CAS 落空后对齐并重试 → T+s1+s2，两边都记名单；
+ *   discharge + 减时 → 赢家写 T-s1，输家重试 → T-s1-s2（仍 > now+30 就继续禁言，否则解禁）；
  *   dose + 出院解禁 → 赢家解禁（status=discharged），输家 CAS 落空 → 补偿解禁，卡片只留“已出院”。
  */
 
@@ -49,28 +54,29 @@ import {
   listSessionActions,
   markSessionDischarged,
   removeSessionAction,
+  setSessionActionUntil,
 } from './db.js';
 import { displayName, stripBidiControls, userMention } from './format.js';
 import { call, tryAnswerCallbackQuery, tryEditMessage, tryRestrictMember, tryUnmuteMember } from './telegram.js';
 import { dayEndSeconds, formatClock, unixSeconds } from './time.js';
 
-/** 参与动作：加大药量（+1 分钟）。 */
+/** 参与动作：加大药量（第 k 个参与者 +k 分钟）。 */
 export const ACTION_DOSE = 'dose';
-/** 参与动作：申请出院（-1 分钟）。 */
+/** 参与动作：申请出院（第 k 个参与者 -k 分钟）。 */
 export const ACTION_DISCHARGE = 'discharge';
 
 /** callback_data 前缀（mz = 门诊，避免与未来其它按钮冲突）。 */
 const CALLBACK_PREFIX = 'mz:';
-/** 加大药量步长（秒）。 */
+/** 加大药量的单位步长（秒）：本次序号 k 的人加 `k * 该值` 秒。 */
 const DOSE_STEP_SECONDS = 60;
-/** 申请出院步长（秒）。 */
+/** 申请出院的单位步长（秒）：本次序号 k 的人减 `k * 该值` 秒。 */
 const DISCHARGE_STEP_SECONDS = 60;
 /** 安全阈值：Telegram 把距当前 <30 秒的 until_date 当永久禁言，所以 <= now+30s 一律改为立即解禁。 */
 const MIN_SAFE_SECONDS = 30;
 
-/** 按钮文案。 */
-const DOSE_BUTTON_TEXT = '💉 加大药量（+1分钟）';
-const DISCHARGE_BUTTON_TEXT = '🏠 申请出院（-1分钟）';
+/** 按钮文案（具体的加减分钟数只在 toast 里回显，按钮上不再显示）。 */
+const DOSE_BUTTON_TEXT = '💉 加大药量';
+const DISCHARGE_BUTTON_TEXT = '🏠 申请出院';
 
 /** 撤按钮用：机器人 API 里 `{inline_keyboard: []}` 表示清空 inline keyboard。 */
 const EMPTY_KEYBOARD = { inline_keyboard: [] };
@@ -93,13 +99,27 @@ const FALLBACK_TZ_NAME = 'Asia/Shanghai';
 const DOSAGE_LINE_RE = /⏱ <b>疗程<\/b>: (\d+)分钟（([^（）]*) 自动出院）/;
 
 /**
+ * 参与序号的累计效应对应的分钟数：第 k 个人加减 k 分钟，前 n 个人的累计变化
+ * 就是 1+2+…+n = n(n+1)/2 分钟。
+ * @param {number} count 该动作的参与人数。
+ * @returns {number} 累计分钟数（非正数/非法一律按 0）。
+ */
+function accumulateMinutes(count) {
+  const value = Number(count);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const n = Math.trunc(value);
+  return (n * (n + 1)) / 2;
+}
+
+/**
  * 把「疗程」行改写成带净增量的算式，并把括号里的时刻同步成当前真实的 until。
  *
  * 口径：基础分钟取原文里匹配到的数字（如 5），不按点击次数倒推；
- * 净增量 = 加大药量次数 - 申请出院次数，正数写 `+n`、负数写 `-n`、0 则不带符号。
+ * 净增量 = 加大药量的累计加时（d(d+1)/2） - 申请出院的累计减时（r(r+1)/2），
+ * 正数写 `+n`、负数写 `-n`、0 则不带符号。
  * 净增量为 0 且时刻也没变时一个字符都不动，避免产生“无意义编辑”。
  * @param {string} text 病历正文。
- * @param {number} net 净点击次数（dose 次数 - discharge 次数）。
+ * @param {number} net 净增量（分钟，可负）。
  * @param {number} untilTs 当前直到时刻（unix 秒）；非法/<=0 表示拿不到，保留原文时间。
  * @param {string} tzName 渲染时刻用的 IANA 时区。
  * @returns {string} 改写后的正文（匹配不到时原样返回）。
@@ -241,8 +261,8 @@ function clickerName(from, message) {
  * 但同一个用户只会出现在其中一行（由 `mute_actions` 主键保证）。
  * 没有任何点击时不追加空行。
  *
- * 「疗程」行（默认模板的 `5分钟（10:05 自动出院）`）会按**净点击次数**改写成
- * 算式（`5+1分钟` / `5-1分钟`），并把括号里的时刻同步成当前真实的 until；
+ * 「疗程」行（默认模板的 `5分钟（10:05 自动出院）`）会按**累计增量的净额**改写成
+ * 算式（`5+1分钟` / `5-3分钟`，净 0 回落到 `5分钟`），并把括号里的时刻同步成当前真实的 until；
  * 每次渲染都从原始 baseText 重算，绝不回写 base_text，所以不会叠加漂移。
  * @param {Object} params 参数。
  * @param {string} params.baseText 病历原始 HTML 文本（保持原始模板，不被改写；渲染前会剔除 bidi 控制符）。
@@ -273,8 +293,9 @@ export function renderSessionText({
   // 这里先剥离再渲染，历史卡片在下次按钮刷新 / 关闭重渲染时自动自愈，无需数据迁移。
   // 注意只剔控制符、不 trim 正文：模板里的换行与缩进必须原样保留。
   let text = stripBidiControls(baseText);
-  // 净点击次数即“加了多少分钟”：dose 记 +1、discharge 记 -1，两者抵消。
-  text = applyDosageDelta(text, doseMentions.length - dischargeMentions.length, untilTs, normalizeTzName(tzName));
+  // 第 k 个参与者加减 k 分钟 → d 人加药累计 +d(d+1)/2，r 人出院累计 -r(r+1)/2，两者相抵即算式净额。
+  const netMinutes = accumulateMinutes(doseMentions.length) - accumulateMinutes(dischargeMentions.length);
+  text = applyDosageDelta(text, netMinutes, untilTs, normalizeTzName(tzName));
   if (doseMentions.length > 0) text += `\n🩺 <b>专家会诊</b>: ${doseMentions.join('、')}`;
   if (dischargeMentions.length > 0) text += `\n🏠 <b>患者家属</b>: ${dischargeMentions.join('、')}`;
   if (discharged) text += DISCHARGED_SUFFIX;
@@ -371,20 +392,117 @@ async function dropAction(db, { sessionId, userId, action }) {
 }
 
 /**
+ * 归一化本次动作的步长（秒）：非法/非正数回落到基数步长，避免出现 0 步长或 NaN。
+ * @param {number} stepSeconds 候选步长（秒）。
+ * @param {number} [unit=DOSE_STEP_SECONDS] 基数步长（秒）。
+ * @returns {number} 可用步长（秒，>= 1）。
+ */
+function normalizeStep(stepSeconds, unit = DOSE_STEP_SECONDS) {
+  const value = Number(stepSeconds);
+  if (Number.isFinite(value) && value > 0) return Math.trunc(value);
+  return unit > 0 ? Math.trunc(unit) : 60;
+}
+
+/**
+ * 把步长（秒）换算成 toast 里展示的分钟数。
+ * @param {number} stepSeconds 本次动作的步长（秒）。
+ * @returns {number} 分钟数（>= 1）。
+ */
+function stepMinutes(stepSeconds) {
+  const minutes = Math.round(normalizeStep(stepSeconds) / 60);
+  return minutes >= 1 ? minutes : 1;
+}
+
+/**
+ * 在参与记录里定位“本次用户 + 本次动作”的 1-based 序号，以及该动作的记录总数。
+ *
+ * 序号口径：把参与记录（`listSessionActions` 的既有排序：created_at ASC, rowid ASC）
+ * 按 action 过滤后，某条记录在其中的位置即它的序号 —— 即“第 k 个点的人加减 k 分钟”。
+ * 两种动作各自独立排序计数（加大药量的第 1 人与申请出院的第一人都是 1）。
+ * @param {Array<any>} actions 参与记录（点击顺序）。
+ * @param {number} userId 本次参与人 id。
+ * @param {string} action 本次动作。
+ * @returns {{rank: number, total: number}} rank: 1-based 序号（0 表示列表里定位不到）；total: 该动作的记录数。
+ */
+export function resolveActionRank(actions, userId, action) {
+  const list = Array.isArray(actions) ? actions : [];
+  let total = 0;
+  let rank = 0;
+  for (const item of list) {
+    if (item === null || item === undefined) continue;
+    if (item.action !== action) continue;
+    total += 1;
+    if (rank === 0 && Number(item.user_id) === Number(userId)) rank = total;
+  }
+  return { rank, total };
+}
+
+/**
+ * 取本次参与者的序号（读库失败或定位不到时给出安全兜底，绝不返回 0）。
+ * @param {any} db D1 绑定。
+ * @param {number} sessionId 会话 id。
+ * @param {number} userId 参与人 id。
+ * @param {string} action 本次动作。
+ * @returns {Promise<number>} 1-based 序号（>= 1）。
+ */
+async function resolveSeat(db, sessionId, userId, action) {
+  try {
+    const actions = await listSessionActions(db, sessionId);
+    const { rank, total } = resolveActionRank(actions, userId, action);
+    if (rank > 0) return rank;
+    // 兜底：刚插入的记录没读到（读延迟 / 并发里被挤掉）时按该动作现有记录数计，至少算第 1 个。
+    return total > 0 ? total : 1;
+  } catch (err) {
+    console.warn(`[interaction] resolve seat failed (session=${sessionId}, user=${userId}): ${describeError(err)}`);
+    return 1;
+  }
+}
+
+/**
+ * 回填本次参与记录的 until_ts_after 快照（best-effort，失败只记日志）。
+ *
+ * 序号决定步长，而序号要等 `addSessionAction` 之后才能读出来，所以插入时先占位 0，
+ * 等本次动作真实落地（或确实 capped / ended）后再把最终 until 写回去。
+ * @param {any} db D1 绑定。
+ * @param {Object} params 参数。
+ * @param {number} params.sessionId 会话 id。
+ * @param {number} params.userId 参与人 id。
+ * @param {string} params.action 动作。
+ * @param {number} params.untilTs 本次动作后的 until 快照（0 = 立即解禁）。
+ * @returns {Promise<void>} 无返回值。
+ */
+async function recordActionUntil(db, { sessionId, userId, action, untilTs }) {
+  try {
+    await setSessionActionUntil(db, {
+      sessionId,
+      userId,
+      action,
+      untilTsAfter: Number.isFinite(Number(untilTs)) && Number(untilTs) > 0 ? Math.trunc(Number(untilTs)) : 0,
+    });
+  } catch (err) {
+    console.warn(
+      `[interaction] setSessionActionUntil failed (session=${sessionId}, user=${userId}, action=${action}): ${describeError(err)}`,
+    );
+  }
+}
+
+/**
  * 算“加大药量”后的 until，并守住 Telegram 的 30 秒红线。
  *
- * 两步：先按“旧值 + 60 并截到本地当日 23:59:59”算上限后的值；再做安全下限 ——
+ * 两步：先按“旧值 + 本次步长 并截到本地当日 23:59:59”算上限后的值；再做安全下限 ——
  * Telegram 把距当前 <30 秒的 until_date 当**永久禁言**，所以一旦目标距 now 不足 30 秒，
- * 就抬到 now+60（与 moderation.resolveUntilTs 同口径：宁可略微越过午夜，也不能把用户永久封掉）。
+ * 就抬到 now+本次步长（与 moderation.resolveUntilTs 同口径：宁可略微越过午夜，也不能把用户永久封掉）。
  * 最后与旧值取大：抬升/截断后若并不比原值更晚，就没有“加时”可言，调用方按“已到上限”处理。
  * @param {number} oldUntil 旧解禁时刻（unix 秒）。
  * @param {number} now 当前 unix 秒。
  * @param {number} dayEndTs 本地当日 23:59:59 的 unix 秒。
+ * @param {number} [stepSeconds=DOSE_STEP_SECONDS] 本次参与者的步长（秒）= 序号 * 单位步长。
  * @returns {number} 目标解禁时刻（<= oldUntil 表示“已到上限，别动时长”）。
  */
-function nextDoseUntil(oldUntil, now, dayEndTs) {
-  const capped = Math.min(oldUntil + DOSE_STEP_SECONDS, dayEndTs);
-  const safe = capped - now < MIN_SAFE_SECONDS ? now + DOSE_STEP_SECONDS : capped;
+function nextDoseUntil(oldUntil, now, dayEndTs, stepSeconds = DOSE_STEP_SECONDS) {
+  const step = normalizeStep(stepSeconds);
+  const capped = Math.min(oldUntil + step, dayEndTs);
+  const safe = capped - now < MIN_SAFE_SECONDS ? now + step : capped;
   return Math.max(safe, oldUntil);
 }
 
@@ -473,19 +591,23 @@ async function compensateEndedSession({ db, token, session, fresh }) {
 }
 
 /**
- * 执行“加大药量”：旧 until + 60，截到本地当日 23:59:59，并守住 30 秒安全下限。
+ * 执行“加大药量”：旧 until + 本次步长（第 k 个参与者 +k 分钟），截到本地当日 23:59:59，
+ * 并守住 30 秒安全下限。重试分支沿用同一用户对应的步长，绝不重新算序号。
  * @param {Object} params 参数。
  * @param {any} params.db D1 绑定。
  * @param {string} params.token Bot Token。
  * @param {any} params.session 会话对象（status 必为 active，且 now < until_ts）。
  * @param {number} params.now 当前 unix 秒。
  * @param {number} params.dayEndTs 本地当日 23:59:59 的 unix 秒。
+ * @param {number} [params.stepSeconds] 本次参与者的步长（秒）；缺省按一个单位步长。
  * @returns {Promise<{status: string, toast: string, untilTs?: number}>} status: extended | capped | ended | failed；
  *   untilTs 是本次点击后**真实生效**的直到时刻（供病历卡片同步显示时间）。
  */
-async function applyDose({ db, token, session, now, dayEndTs }) {
+async function applyDose({ db, token, session, now, dayEndTs, stepSeconds = DOSE_STEP_SECONDS }) {
   const oldUntil = session.until_ts;
-  const target = nextDoseUntil(oldUntil, now, dayEndTs);
+  const step = normalizeStep(stepSeconds);
+  const minutes = stepMinutes(step);
+  const target = nextDoseUntil(oldUntil, now, dayEndTs, step);
 
   // 已顶到当日上限（或被截/抬升后不再更晚）：名单照记（用户确实参加了会诊），
   // 但时长不变、不发多余的 API 调用。
@@ -518,7 +640,8 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
     const synced = await syncTelegramToUntil({ token, session, untilTs: fresh.until_ts, now });
     if (!synced) console.warn(`[interaction] dose re-sync failed (session=${session.session_id})`);
 
-    const retryTarget = nextDoseUntil(fresh.until_ts, now, dayEndTs);
+    // 重试沿用同一用户对应的步长（序号在插入参与记录时就定死了，不随并发改变）。
+    const retryTarget = nextDoseUntil(fresh.until_ts, now, dayEndTs, step);
     if (retryTarget > fresh.until_ts) {
       if (await tryRestrictMember(token, session.chat_id, session.user_id, retryTarget)) {
         applied = await compareAndSetSessionUntil(db, {
@@ -549,8 +672,10 @@ async function applyDose({ db, token, session, now, dayEndTs }) {
     }
   }
 
-  console.log(`[interaction] dose session=${session.session_id} until=${oldUntil}->${finalUntil} left=${finalUntil - now}s`);
-  return { status: 'extended', toast: '已加大药量 1 分钟', untilTs: finalUntil };
+  console.log(
+    `[interaction] dose session=${session.session_id} step=${step}s until=${oldUntil}->${finalUntil} left=${finalUntil - now}s`,
+  );
+  return { status: 'extended', toast: `已加大药量 ${minutes} 分钟`, untilTs: finalUntil };
 }
 
 /**
@@ -577,18 +702,22 @@ async function isPatientStillRestricted(token, chatId, userId) {
 }
 
 /**
- * 执行“申请出院”：旧 until - 60；减到不足以安全设置就立即解禁。
+ * 执行“申请出院”：旧 until - 本次步长（第 k 个申请出院的人 -k 分钟）；减到不足以安全设置就立即解禁。
+ * 重试分支沿用同一用户对应的步长，绝不重新算序号。
  * @param {Object} params 参数。
  * @param {any} params.db D1 绑定。
  * @param {string} params.token Bot Token。
  * @param {any} params.session 会话对象（status 必为 active，且 now < until_ts）。
  * @param {number} params.now 当前 unix 秒。
+ * @param {number} [params.stepSeconds] 本次参与者的步长（秒）；缺省按一个单位步长。
  * @returns {Promise<{status: string, toast: string, untilTs?: number}>} status: lifted | reduced | failed；
  *   untilTs 是本次点击后**真实生效**的直到时刻（立即解禁时为解禁时刻 now）。
  */
-async function applyDischarge({ db, token, session, now }) {
+async function applyDischarge({ db, token, session, now, stepSeconds = DISCHARGE_STEP_SECONDS }) {
   const oldUntil = session.until_ts;
-  const reduced = oldUntil - DISCHARGE_STEP_SECONDS;
+  const step = normalizeStep(stepSeconds, DISCHARGE_STEP_SECONDS);
+  const minutes = stepMinutes(step);
+  const reduced = oldUntil - step;
 
   // 减到安全阈值以内（<= now+30s）：立即解禁。
   // 严禁套用 now+60 抬升逻辑，否则“申请出院”会变成“延长住院”。
@@ -599,7 +728,9 @@ async function applyDischarge({ db, token, session, now }) {
     // 解禁是幂等的：CAS（active->discharged）没拿到行说明别人已经先出院了，无需补偿。
     const applied = await markSessionDischarged(db, { sessionId: session.session_id, untilTs: now, now });
     if (!applied) console.warn(`[interaction] discharge transition missed (session=${session.session_id})`);
-    console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${now} lifted=true`);
+    console.log(
+      `[interaction] discharge session=${session.session_id} step=${step}s until=${oldUntil}->${now} lifted=true`,
+    );
     return { status: 'lifted', toast: '患者已出院，恢复发言', untilTs: now };
   }
 
@@ -628,7 +759,8 @@ async function applyDischarge({ db, token, session, now }) {
     const synced = await syncTelegramToUntil({ token, session, untilTs: fresh.until_ts, now });
     if (!synced) console.warn(`[interaction] discharge re-sync failed (session=${session.session_id})`);
 
-    const retryReduced = fresh.until_ts - DISCHARGE_STEP_SECONDS;
+    // 重试沿用同一用户对应的步长（序号在插入参与记录时就定死了，不随并发改变）。
+    const retryReduced = fresh.until_ts - step;
     if (retryReduced > now + MIN_SAFE_SECONDS) {
       if (await tryRestrictMember(token, session.chat_id, session.user_id, retryReduced)) {
         applied = await compareAndSetSessionUntil(db, {
@@ -656,8 +788,10 @@ async function applyDischarge({ db, token, session, now }) {
     }
   }
 
-  console.log(`[interaction] discharge session=${session.session_id} until=${oldUntil}->${finalUntil} lifted=false`);
-  return { status: 'reduced', toast: '已减少 1 分钟住院时间', untilTs: finalUntil };
+  console.log(
+    `[interaction] discharge session=${session.session_id} step=${step}s until=${oldUntil}->${finalUntil} lifted=false`,
+  );
+  return { status: 'reduced', toast: `已减少 ${minutes} 分钟住院时间`, untilTs: finalUntil };
 }
 
 /**
@@ -792,23 +926,17 @@ export async function handleCallbackQuery(update, env, cfg) {
     }
 
     const dayEndTs = dayEndSeconds(new Date(now * 1000), cfg.tzName);
-    /** 本次动作后的 until 快照：0 表示“立即解禁”；加时被当日上限截住时保持旧值。 */
-    let plannedUntilTs = 0;
-    if (parsed.action === ACTION_DOSE) {
-      plannedUntilTs = nextDoseUntil(session.until_ts, now, dayEndTs);
-    } else {
-      const reduced = session.until_ts - DISCHARGE_STEP_SECONDS;
-      plannedUntilTs = reduced <= now + MIN_SAFE_SECONDS ? 0 : reduced;
-    }
 
     // 抢参与资格：主键冲突（已参与过）会拿到 changes=0 => 重复/互斥点击。
+    // until_ts_after 在此先占位 0 —— 步长由“本次用户的参与序号”决定，而序号要等插入
+    // 之后重新读参与记录才定得下来，真实快照由 recordActionUntil 在动作落地后回填。
     const accepted = await addSessionAction(db, {
       sessionId: session.session_id,
       userId,
       action: parsed.action,
       userName: clickerName(from, message),
       username: typeof from.username === 'string' ? from.username : '',
-      untilTsAfter: plannedUntilTs,
+      untilTsAfter: 0,
       now,
     });
     if (!accepted) {
@@ -818,39 +946,72 @@ export async function handleCallbackQuery(update, env, cfg) {
       return;
     }
 
+    // 序号 = 本次用户在该动作参与顺序里的 1-based 位置 → 第 k 个人加/减 k 分钟。
+    // 两种动作各自独立计数；定位不到时 resolveSeat 按该动作现有记录数兜底，绝不产生 0 步长。
+    const seat = await resolveSeat(db, session.session_id, userId, parsed.action);
+    const unit = parsed.action === ACTION_DOSE ? DOSE_STEP_SECONDS : DISCHARGE_STEP_SECONDS;
+    const stepSeconds = Math.max(1, seat) * unit;
+
     if (parsed.action === ACTION_DOSE) {
-      const outcome = await applyDose({ db, token: cfg.botToken, session, now, dayEndTs });
+      const outcome = await applyDose({
+        db,
+        token: cfg.botToken,
+        session,
+        now,
+        dayEndTs,
+        stepSeconds,
+      });
       if (outcome.status === 'failed') {
         await dropAction(db, { sessionId: session.session_id, userId, action: ACTION_DOSE });
         await answer(outcome.toast);
         return;
       }
+      // 病历卡片的「疗程」行要按本次真实结果同步时间（拿不到就退回会话里的原值）。
+      const appliedUntil = refreshUntil(outcome, session);
+      await recordActionUntil(db, {
+        sessionId: session.session_id,
+        userId,
+        action: ACTION_DOSE,
+        untilTs: appliedUntil,
+      });
       await refreshNotice({
         db,
         token: cfg.botToken,
         session,
         discharged: outcome.status === 'ended',
-        // 病历卡片的「疗程」行要按本次真实结果同步时间（拿不到就退回会话里的原值）。
-        untilTs: refreshUntil(outcome, session),
+        untilTs: appliedUntil,
         tzName: cfg.tzName,
       });
       await answer(outcome.toast);
       return;
     }
 
-    const outcome = await applyDischarge({ db, token: cfg.botToken, session, now });
+    const outcome = await applyDischarge({
+      db,
+      token: cfg.botToken,
+      session,
+      now,
+      stepSeconds,
+    });
     if (outcome.status === 'failed') {
       await dropAction(db, { sessionId: session.session_id, userId, action: ACTION_DISCHARGE });
       await answer(outcome.toast);
       return;
     }
-    // 真的出院（已解禁）才撤按钮 + 打“患者已出院”；只是减了 1 分钟则保留按钮继续会诊。
+    // 真的出院（已解禁）才撤按钮 + 打“患者已出院”；只是减了若干分钟则保留按钮继续会诊。
+    const appliedUntil = refreshUntil(outcome, session);
+    await recordActionUntil(db, {
+      sessionId: session.session_id,
+      userId,
+      action: ACTION_DISCHARGE,
+      untilTs: appliedUntil,
+    });
     await refreshNotice({
       db,
       token: cfg.botToken,
       session,
       discharged: outcome.status === 'lifted',
-      untilTs: refreshUntil(outcome, session),
+      untilTs: appliedUntil,
       tzName: cfg.tzName,
     });
     await answer(outcome.toast);

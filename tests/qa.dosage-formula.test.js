@@ -1,13 +1,16 @@
 /**
- * @file QA 独立验收：病历卡片「疗程」行动态算式（5+1分钟 / 5-1分钟）的边界、时区与并发。
+ * @file QA 独立验收：病历卡片「疗程」行动态算式（5+1分钟 / 5-3分钟）的边界、时区与并发。
+ *
+ * 现行算法口径：每个动作**各自独立**按参与先后递增 —— 第 k 个点「加大药量」的人 +k 分钟，
+ * 第 k 个点「申请出院」的人 -k 分钟；卡片算式里的净额 = d(d+1)/2 - r(r+1)/2（d/r 为两类人数）。
  *
  * 只补工程师自测没覆盖到的四类缝隙，断言口径全部来自需求原文：
- * 1) **负向边界**：5 分钟病房被 5 个人点完「申请出院」——必须落在 `5-5分钟` 并立即解禁，
- *    不允许出现 `5-6分钟` / NaN / 除不尽的残值；
+ * 1) **负向边界**：5 分钟病房被 3 个人点完「申请出院」（-1/-2/-3 = 累计 -6）——必须落在
+ *    `5-6分钟` 并立即解禁，不允许出现 `5-7分钟` / NaN / 除不尽的残值；
  * 2) **时区链路**：`TZ_NAME=UTC` 时，首发病历、点击刷新、旧病历关闭三条路径都必须用
  *    `cfg.tzName` 渲染括号里的时刻（不能有哪一处偷偷退回 Asia/Shanghai）；
  * 3) **并发重试**：CAS 落空走重试分支时，卡片时间必须等于**最终落地的** until_ts，
- *    算式必须等于净参与人数（两者与 DB 三方自洽）；
+ *    重试要沿用本次用户自己的步长（序号），算式与 DB 三方自洽；
  * 4) **兼容与不叠加**：`closeStaleSessions` 不传 tzName 的旧调用方按默认时区兜底；
  *    多次来回点击始终从 base_text 重算，不出现叠加漂移，base_text 永不被回写。
  */
@@ -196,15 +199,22 @@ function raceDb(db, { match, before }) {
 /** CAS 更新语句的识别特征。 */
 const isCasSql = (sql) => sql.includes('UPDATE mute_sessions SET until_ts = ? WHERE session_id = ? AND status');
 
-// ------------------------------------------------ 1. 负向边界：-1 一直减到 0
+// ------------------------------------------------ 1. 负向边界：按序号递增地减到 0
 
-test('疗程算式边界：5 分钟病房被 5 个人点完「申请出院」→ 5-5分钟并立即解禁，不留 5-6 / NaN', async (t) => {
+test('疗程算式边界：5 分钟病房被 3 个人点完「申请出院」→ 5-6分钟并立即解禁，不留 NaN', async (t) => {
   const ctx = setup(t);
   await deliver(ctx, hit(1)); // until = NOW+300 → 10:05
   const session = lastSession(ctx.db);
   assert.equal(dosageLine(session.base_text), '⏱ <b>疗程</b>: 5分钟（10:05 自动出院）', '初始基线');
 
-  for (let i = 0; i < 5; i += 1) {
+  // 第 k 个申请出院的人减 k 分钟：-1 / -2 / -3（累计 -6），300 秒被减完后立即解禁。
+  const script = [
+    { minus: 60, cumulative: 1, line: '⏱ <b>疗程</b>: 5-1分钟（10:04 自动出院）', until: NOW + 240 },
+    { minus: 120, cumulative: 3, line: '⏱ <b>疗程</b>: 5-3分钟（10:02 自动出院）', until: NOW + 120 },
+    { minus: 180, cumulative: 6, line: '⏱ <b>疗程</b>: 5-6分钟（10:00 自动出院）', until: NOW },
+  ];
+  for (let i = 0; i < script.length; i += 1) {
+    const step = script[i];
     await deliver(
       ctx,
       click(session.session_id, 'discharge', {
@@ -214,20 +224,19 @@ test('疗程算式边界：5 分钟病房被 5 个人点完「申请出院」→
     );
 
     const edited = ctx.stub.last('editMessageText');
-    const line = dosageLine(edited.text);
     assert.equal(
-      line,
-      `⏱ <b>疗程</b>: 5-${i + 1}分钟（${formatClock(NOW + 300 - (i + 1) * 60, 'Asia/Shanghai')} 自动出院）`,
-      `第 ${i + 1} 次申请出院：算式必须逐次 -1，时刻必须同步到真实 until`,
+      dosageLine(edited.text),
+      step.line,
+      `第 ${i + 1} 个申请出院（-${step.minus / 60} 分钟）：算式必须按累计 -${step.cumulative} 分钟、时刻同步到真实 until`,
     );
     assert.ok(!/NaN|undefined|Infinity/.test(edited.text), '不得渲染出 NaN/undefined/Infinity');
-    assert.equal(lastSession(ctx.db).until_ts, NOW + 300 - (i + 1) * 60, 'DB until 与算式同步递减');
+    assert.equal(lastSession(ctx.db).until_ts, step.until, 'DB until 与算式同步递减');
   }
 
   const last = ctx.stub.last('editMessageText');
-  assert.equal(dosageLine(last.text), '⏱ <b>疗程</b>: 5-5分钟（10:00 自动出院）', '减到 0 就是 5-5分钟');
-  assert.ok(!last.text.includes('5-6'), '已经解禁，不允许继续减成 5-6');
-  assert.ok(last.text.endsWith(DISCHARGED_SUFFIX), '第 5 次要打“患者已出院”');
+  assert.equal(dosageLine(last.text), '⏱ <b>疗程</b>: 5-6分钟（10:00 自动出院）', '累计减完 6 分钟，300 秒被减到 0');
+  assert.ok(!last.text.includes('5-7'), '已经解禁，不允许继续减成 5-7');
+  assert.ok(last.text.endsWith(DISCHARGED_SUFFIX), '第 3 次要打“患者已出院”');
   assert.deepEqual(last.reply_markup, { inline_keyboard: [] }, '出院必须撤按钮');
 
   const stored = ctx.db.__muteSessions.get(session.session_id);
@@ -235,19 +244,19 @@ test('疗程算式边界：5 分钟病房被 5 个人点完「申请出院」→
   assert.equal(stored.until_ts, NOW, '立即解禁：until_ts 落到解禁时刻');
   assert.match(ctx.stub.last('answerCallbackQuery').text, /患者已出院/);
 
-  // 第 6 个人还能点（客户端缓存），但只能走“会诊已结束”的兜底，算式不得再退一格
+  // 第 4 个人还能点（客户端缓存），但只能走“会诊已结束”的兜底，算式不得再退一格
   const editsBefore = ctx.stub.count('editMessageText');
   const restrictsBefore = ctx.stub.count('restrictChatMember');
   await deliver(
     ctx,
     click(session.session_id, 'discharge', {
       messageId: session.notice_message_id,
-      from: VISITORS[5],
+      from: VISITORS[3],
     }),
   );
   assert.equal(ctx.stub.count('restrictChatMember'), restrictsBefore, '已出院不得再改禁言（不得再发 restrictChatMember）');
   assert.equal(ctx.stub.count('editMessageText'), editsBefore + 1, '兜底再撤一次按钮');
-  assert.equal(dosageLine(ctx.stub.last('editMessageText').text), '⏱ <b>疗程</b>: 5-5分钟（10:00 自动出院）');
+  assert.equal(dosageLine(ctx.stub.last('editMessageText').text), '⏱ <b>疗程</b>: 5-6分钟（10:00 自动出院）');
 });
 
 // ------------------------------------------------ 2. 时区链路
@@ -292,7 +301,7 @@ test('疗程算式时区：TZ_NAME=UTC 时首发病历 / 点击刷新 / 旧病�
 
 // ------------------------------------------------ 3. 并发重试分支的算式与时间
 
-test('疗程算式并发：CAS 落空走重试时，卡片时刻 = 最终落地的 until_ts，算式 = 净参与人数', async (t) => {
+test('疗程算式并发：CAS 落空走重试时，卡片时刻 = 最终落地的 until_ts，算式 = 各自动作的累计净额', async (t) => {
   const ctx = setup(t);
   await deliver(ctx, hit(1)); // until = NOW+300 → 10:05
   const session = lastSession(ctx.db);
@@ -333,16 +342,17 @@ test('疗程算式并发：CAS 落空走重试时，卡片时刻 = 最终落地�
   );
 
   assert.equal(raced.__fired(), 1, '前置条件：并发必须真的注入到 CAS 那一刻');
-  assert.equal(lastSession(ctx.db).until_ts, NOW + 480, '重试分支要叠加：10:05 +60(他人) +60(本次)');
+  // 本次是第 2 个加药的人 → 步长 +120 秒；重试沿用同一用户的步长（fresh 420 + 120 = 540）。
+  assert.equal(lastSession(ctx.db).until_ts, NOW + 540, '重试分支按本次用户的步长叠加：10:05 +60(他人) +120(本次)');
   assert.equal(ctx.db.__muteActions.size, 3, '三条参与记录（含并发提交的那条）');
 
   const edited = ctx.stub.last('editMessageText');
   assert.equal(
     dosageLine(edited.text),
-    `⏱ <b>疗程</b>: 5+3分钟（${formatClock(NOW + 480, 'Asia/Shanghai')} 自动出院）`,
-    '算式必须用净参与人数（+3），括号时刻必须用重试后真正落地的 until（10:08）',
+    `⏱ <b>疗程</b>: 5+6分钟（${formatClock(NOW + 540, 'Asia/Shanghai')} 自动出院）`,
+    '三人加药累计 1+2+3=6 分钟；括号时刻必须用重试后真正落地的 until（10:09）',
   );
-  assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 480, 'Telegram 侧与库里一致');
+  assert.equal(ctx.stub.last('restrictChatMember').until_date, NOW + 540, 'Telegram 侧与库里一致');
   assert.ok(!edited.text.includes('5+1分钟'), '不能被重试前的中间值污染');
 });
 
@@ -389,12 +399,12 @@ test('疗程算式不叠加：来回复点始终从 base_text 重算，base_text
   const session = lastSession(ctx.db);
   const baseText = session.base_text;
 
-  // +1 → +2 → +1 → +2（两步之间夹一次反向点击，验证不会出现 5+1+1 / 5+2+1 之类的叠加）
+  // 每步的增量按参与者序号递增：+1 / +2 / -1 / +3，始终从 base_text 重算，不出现 5+1+1 之类的叠加。
   const script = [
     { action: 'dose', who: VISITORS[0], line: '⏱ <b>疗程</b>: 5+1分钟（10:06 自动出院）', until: NOW + 360 },
-    { action: 'dose', who: VISITORS[1], line: '⏱ <b>疗程</b>: 5+2分钟（10:07 自动出院）', until: NOW + 420 },
-    { action: 'discharge', who: VISITORS[2], line: '⏱ <b>疗程</b>: 5+1分钟（10:06 自动出院）', until: NOW + 360 },
-    { action: 'dose', who: VISITORS[3], line: '⏱ <b>疗程</b>: 5+2分钟（10:07 自动出院）', until: NOW + 420 },
+    { action: 'dose', who: VISITORS[1], line: '⏱ <b>疗程</b>: 5+3分钟（10:08 自动出院）', until: NOW + 480 },
+    { action: 'discharge', who: VISITORS[2], line: '⏱ <b>疗程</b>: 5+2分钟（10:07 自动出院）', until: NOW + 420 },
+    { action: 'dose', who: VISITORS[3], line: '⏱ <b>疗程</b>: 5+5分钟（10:10 自动出院）', until: NOW + 600 },
   ];
   for (const step of script) {
     await deliver(
@@ -417,7 +427,7 @@ test('疗程算式不叠加：来回复点始终从 base_text 重算，base_text
 
   // 最终正文结构：疗程行 + 两行名单，且名字仍走 userMention
   const finalText = ctx.stub.last('editMessageText').text;
-  assert.ok(finalText.startsWith(ctx.db.__muteSessions.get(session.session_id).base_text.replace('5分钟（10:05 自动出院）', '5+2分钟（10:07 自动出院）')));
+  assert.ok(finalText.startsWith(ctx.db.__muteSessions.get(session.session_id).base_text.replace('5分钟（10:05 自动出院）', '5+5分钟（10:10 自动出院）')));
   assert.ok(finalText.includes(`🩺 <b>专家会诊</b>: ${userMention(VISITORS[0].id, VISITORS[0].first_name)}`));
   assert.ok(finalText.includes(`🏠 <b>患者家属</b>: ${userMention(VISITORS[2].id, VISITORS[2].first_name)}`));
 });

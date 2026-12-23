@@ -141,8 +141,8 @@ test('QA：会诊/家属名单带 bidi 昵称时清理干净，同时「疗程�
     tzName: 'Asia/Shanghai',
   });
   assert.ok(!RESIDUAL_BIDI_RE.test(text), `整张病历不得残留控制符：${JSON.stringify(text)}`);
-  // 净点击 = 2 次加大药量 - 1 次申请出院 = +1
-  assert.ok(text.includes('⏱ <b>疗程</b>: 10+1分钟（10:10 自动出院）'), `疗程算式被破坏：${text}`);
+  // 按序号递增：加大药量 2 人累计 +1+2 = +3，申请出院 1 人 -1 → 净 +2
+  assert.ok(text.includes('⏱ <b>疗程</b>: 10+2分钟（10:10 自动出院）'), `疗程算式被破坏：${text}`);
   assert.ok(text.includes(`🩺 <b>专家会诊</b>: ${userMention(2001, '赵六')}、${userMention(2002, 'Wang')}`));
   assert.ok(text.includes(`🏠 <b>患者家属</b>: ${userMention(2003, 'Carol')}`));
 });

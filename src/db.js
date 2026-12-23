@@ -99,6 +99,14 @@ const SELECT_SESSION_ACTIONS_SQL = `SELECT ${ACTION_COLUMNS} FROM mute_actions W
 const DELETE_ACTION_SQL = 'DELETE FROM mute_actions WHERE session_id = ? AND user_id = ? AND action = ?';
 
 /**
+ * 回填参与记录的 until_ts_after 快照。
+ * 步长取决于“本次用户的参与序号”（插入之后才读得出来），所以插入时只能先占位，
+ * 等动作真实落地后再回填；bind 顺序：until_ts_after, session_id, user_id, action。
+ */
+const UPDATE_ACTION_UNTIL_SQL =
+  'UPDATE mute_actions SET until_ts_after = ? WHERE session_id = ? AND user_id = ? AND action = ?';
+
+/**
  * 把 D1 的整数列安全转成 number。
  * @param {unknown} value 原始值。
  * @param {number} fallback 兜底值。
@@ -389,7 +397,8 @@ export async function closeMuteSession(db, { sessionId, status = 'closed', now }
  * @param {string} params.action 'dose' | 'discharge'。
  * @param {string} params.userName 显示名快照。
  * @param {string} params.username @username 快照（可空串）。
- * @param {number} params.untilTsAfter 本次动作后的 until_ts 快照（0 = 立即解禁）。
+ * @param {number} params.untilTsAfter 本次动作后的 until_ts 快照（插入时通常是占位 0，
+ *   真实值由 setSessionActionUntil 回填；0 也可表示“立即解禁”）。
  * @param {number} params.now 当前 unix 秒。
  * @returns {Promise<boolean>} true 表示首次参与；false 表示该用户已参与过本张病历（重复或互斥点击）。
  */
@@ -397,6 +406,24 @@ export async function addSessionAction(db, { sessionId, userId, action, userName
   const result = await db
     .prepare(INSERT_ACTION_SQL)
     .bind(sessionId, userId, action, String(userName), String(username), untilTsAfter, now)
+    .run();
+  return changesOf(result) > 0;
+}
+
+/**
+ * 回填参与记录的 until_ts_after 快照（动作真实落地后调用）。
+ * @param {D1Database} db D1 绑定。
+ * @param {Object} params 参数。
+ * @param {number} params.sessionId 会话 id。
+ * @param {number} params.userId 参与人 user id。
+ * @param {string} params.action 动作（必须与记录里的 action 一致才更新）。
+ * @param {number} params.untilTsAfter 本次动作后的 until_ts 快照（0 = 立即解禁）。
+ * @returns {Promise<boolean>} true 表示已回填。
+ */
+export async function setSessionActionUntil(db, { sessionId, userId, action, untilTsAfter }) {
+  const result = await db
+    .prepare(UPDATE_ACTION_UNTIL_SQL)
+    .bind(untilTsAfter, sessionId, userId, action)
     .run();
   return changesOf(result) > 0;
 }
